@@ -1,0 +1,73 @@
+diff --git a/scripts/install.sh b/scripts/install.sh
+index 31de698..b3e812c 100644
+--- a/scripts/install.sh
++++ b/scripts/install.sh
+@@ -140,7 +140,7 @@ setup_isaacsim() {
+     pip_install "numpy==1.26.0" "typing_extensions==4.12.2" "filelock==3.13.1"
+     pip_install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 \
+       --index-url https://download.pytorch.org/whl/cu128
+-    pip_install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
++    pip_install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.cn
+     pin_runtime_deps
+   else
+     warn "[4/7] IsaacSim 5.1.0 already installed, skipping..."
+diff --git a/src/eval_client/video_workspace.py b/src/eval_client/video_workspace.py
+index 94fd13d..a939f4b 100644
+--- a/src/eval_client/video_workspace.py
++++ b/src/eval_client/video_workspace.py
+@@ -14,26 +14,29 @@ from utils.result_lock import result_lock
+ def encoder_workspace(run_dir: Path):
+     root = run_dir / "_stream"
+     root.mkdir(parents=True, exist_ok=True)
+-    # Creation and taking the directory flock must be indivisible to other sweepers.
++    # Lock a regular .writer.lock file with O_RDWR so PolarFS/NFSv4 flock(LOCK_EX) never raises EBADF.
+     with result_lock(run_dir / "_result.json"):
+         for previous in root.glob("writer-*"):
++            if not previous.is_dir():
++                continue
++            lock_file = previous / ".writer.lock"
+             try:
+-                handle = os.open(previous, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+-            except (FileNotFoundError, PermissionError):
++                handle = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o666)
++            except (FileNotFoundError, PermissionError, OSError):
+                 continue
+             try:
+                 try:
+                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+-                except BlockingIOError:
++                except (BlockingIOError, OSError):
+                     continue
+                 try:
+                     shutil.rmtree(previous)
+-                except (FileNotFoundError, PermissionError):
++                except (FileNotFoundError, PermissionError, OSError):
+                     pass
+             finally:
+                 os.close(handle)
+         workspace = Path(tempfile.mkdtemp(prefix="writer-", dir=root))
+-        handle = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
++        handle = os.open(workspace / ".writer.lock", os.O_CREAT | os.O_RDWR, 0o666)
+         fcntl.flock(handle, fcntl.LOCK_EX)
+     try:
+         yield workspace
+diff --git a/utils/result_lock.py b/utils/result_lock.py
+index a9a7fe1..fb32123 100644
+--- a/utils/result_lock.py
++++ b/utils/result_lock.py
+@@ -10,11 +10,12 @@ PENDING_VIDEO_DIR = "._publishing_videos"
+ 
+ @contextmanager
+ def result_lock(path: Path):
+-    # Lock a stable inode: the result itself is atomically replaced. A read-only
+-    # descriptor also permits collaborators to lock an existing 0644 lockfile.
+     path = path.resolve()
+     lock = path.with_name(f".{path.name}.lock")
+-    fd = os.open(lock, os.O_CREAT | os.O_RDONLY, 0o666)
++    try:
++        fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o666)
++    except PermissionError:
++        fd = os.open(lock, os.O_CREAT | os.O_RDONLY, 0o666)
+     try:
+         fcntl.flock(fd, fcntl.LOCK_EX)
+         yield

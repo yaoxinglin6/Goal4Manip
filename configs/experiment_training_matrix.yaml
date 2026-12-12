@@ -1,0 +1,100 @@
+# Master Controlled-Variable Training & Evaluation Matrix (Goal4Manip)
+# Comparing Goal-Conditioned VLA (Pi_0.5) vs. World-Action Model (OpenWAM) on RoboDojo arx_x5
+
+experiment_design:
+  benchmark: RoboDojo (Bimanual arx_x5)
+  goal_modality: Future Head-Camera RGB (cam_high)
+  goal_horizons:
+    - tag: exp01_none
+      stage1_goal_mode: none
+      vla_lookahead: null
+      wam_lookahead: null
+    - tag: exp11_half
+      stage1_goal_mode: fixed_half
+      vla_lookahead: "t + 25 (H_VLA / 2)"
+      wam_lookahead: "t + 16 (H_WAM / 2)"
+    - tag: exp12_chunk
+      stage1_goal_mode: fixed_chunk
+      vla_lookahead: "t + 50 (H_VLA)"
+      wam_lookahead: "t + 32 (H_WAM)"
+    - tag: exp13_kf
+      stage1_goal_mode: kinematic_kf
+      vla_lookahead: "next kinematic keyframe"
+      wam_lookahead: "next kinematic keyframe"
+    - tag: exp14_subtask
+      stage1_goal_mode: semantic_subtask
+      vla_lookahead: "atomic subtask boundary"
+      wam_lookahead: "atomic subtask boundary"
+    - tag: exp15_dual
+      stage1_goal_mode: dual_scale
+      vla_lookahead: "[kinematic_kf, semantic_subtask]"
+      wam_lookahead: "[kinematic_kf, semantic_subtask]"
+
+paradigms:
+  vla_pi05:
+    backbone: "PaliGemma-2B + SigLIP + Flow-Matching Action Expert"
+    action_space: "14-DoF Joint Space (action_type=joint)"
+    action_chunk_horizon: 50
+    goal_injection_mechanism: "Additional SigLIP 2D visual tokens appended before language/proprioception tokens"
+    config_files: "configs/pi05/pi05_training_configs.yaml"
+
+  wam_openwam:
+    backbone: "Wan2.2-TI2V-5B Causal 3D Video Diffusion + Joint Self-Attention Action Expert"
+    action_space: "14-DoF End-Effector Space (action_type=ee)"
+    world_action_horizon: 32
+    video_latent_frames: 8
+    goal_injection_mechanism: "Clean 3D-VAE future latent prefix frames (t_noise = 0, loss_mask = 0) injected before noisy future video latents"
+    stage1_configs_dir: "configs/openwam/stage1_swap_blocks/"
+    phase2_initial_configs_dir: "configs/openwam/phase2_cotrain10_150steps/"
+    phase2_official_5ep_configs_dir: "configs/openwam/phase2_cotrain10_official_5ep/"
+
+training_stages:
+  stage1_swap_blocks:
+    task: swap_blocks
+    closed_loop_eval_episodes_per_model: 50
+    total_models: 12
+    pi05_recipe:
+      gpus: 2
+      batch_size: 16
+      optimizer_steps: 2000
+      peak_lr: 2.5e-5
+    openwam_recipe:
+      gpus: 2
+      per_gpu_batch_size: 4
+      gradient_accumulation_steps: 8
+      global_batch_size: 64
+      dataloader_steps: 1200
+      learning_rate: 5.0e-5
+
+  phase2_cotrain10_initial:
+    tasks: 10
+    total_sliding_windows: 324569
+    closed_loop_eval_episodes_per_model: 200   # 10 tasks x 20 unseen layouts
+    total_models: 12
+    pi05_recipe:
+      gpus: 2
+      batch_size: 32
+      optimizer_steps: 6000
+      peak_lr: 3.5e-5
+    openwam_initial_recipe:
+      gpus: 2
+      per_gpu_batch_size: 8
+      gradient_accumulation_steps: 4
+      global_batch_size: 64
+      dataloader_steps: 1200
+      learning_rate: 5.0e-5
+
+  phase2_cotrain10_openwam_official_5ep:
+    tasks: 10
+    warmstart_from: "Phase 2 step_1200 checkpoint"
+    gpus: 8
+    per_gpu_batch_size: 16
+    gradient_accumulation_steps: 1
+    global_batch_size: 128
+    num_epochs: 5
+    optimizer_steps: 12680
+    learning_rate: 1.0e-4
+    lr_scheduler: cosine
+    warmup_ratio: 0.05
+    lr_min_ratio: 0.01
+    weight_decay: 0.01

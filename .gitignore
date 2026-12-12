@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.orig
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.pkl
+*.npy
+*.npz
+.DS_Store
+.env

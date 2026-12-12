@@ -1,0 +1,1412 @@
+diff --git a/policy/OpenWAM/OpenWAM/configs/model/video_backbone/wan22_ti2v_5b.yaml b/policy/OpenWAM/OpenWAM/configs/model/video_backbone/wan22_ti2v_5b.yaml
+index 8632b70..7ace935 100644
+--- a/policy/OpenWAM/OpenWAM/configs/model/video_backbone/wan22_ti2v_5b.yaml
++++ b/policy/OpenWAM/OpenWAM/configs/model/video_backbone/wan22_ti2v_5b.yaml
+@@ -6,7 +6,7 @@ defaults:
+   - _self_
+ 
+ name: wan22_ti2v_5b
+-model_path: /path/to/Wan2.2-TI2V-5B  # [Required] weights dir
++model_path: /data/yxl/checkpoints/Wan2.2-TI2V-5B
+ 
+ from_scratch: false   # true = re-init the DiT from scratch (VAE/text encoder still load + freeze)
+ shift_video: 5.0      # flow-matching α-shift for the video scheduler (train + deploy single source of truth)
+diff --git a/policy/OpenWAM/OpenWAM/openwam/dataloader/robodojo.py b/policy/OpenWAM/OpenWAM/openwam/dataloader/robodojo.py
+index d3926da..f87f0cd 100644
+--- a/policy/OpenWAM/OpenWAM/openwam/dataloader/robodojo.py
++++ b/policy/OpenWAM/OpenWAM/openwam/dataloader/robodojo.py
+@@ -42,6 +42,10 @@ _XPOLICYLAB_ROOT = Path(__file__).resolve().parents[5]
+ if str(_XPOLICYLAB_ROOT) not in sys.path:
+     sys.path.insert(0, str(_XPOLICYLAB_ROOT))
+ 
++_GOAL_EXP_DIR = "/data/yxl/repos/goal_exp"
++if _GOAL_EXP_DIR not in sys.path:
++    sys.path.insert(0, _GOAL_EXP_DIR)
++
+ from XPolicyLab.utils.process_data import decode_image_bit
+ 
+ from openwam.dataloader.bases import BaseDataset
+@@ -818,6 +822,20 @@ class RoboDojoDataset(BaseDataset):
+         self._episode_lengths = [int(all_metadata[index]["length"]) for index in selected_indices]
+         self._instructions = [str(all_metadata[index]["instruction"]) for index in selected_indices]
+ 
++        self._goal_mode = str(os.environ.get("STAGE1_GOAL_MODE", "none")).strip() or "none"
++        self._goal_schedules: list[Any] | None = None
++        if self._goal_mode != "none":
++            from stage1_goals import extract_episode_schedule
++
++            self._goal_schedules = []
++            for ep_p in self._episode_files:
++                with h5py.File(ep_p, "r") as hf:
++                    lg = hf["state/left_ee_joint_states"][:, 0]
++                    rg = hf["state/right_ee_joint_states"][:, 0]
++                    lp = hf["state/left_ee_poses"][:, :3]
++                    rp = hf["state/right_ee_poses"][:, :3]
++                    self._goal_schedules.append(extract_episode_schedule(lg, rg, lp, rp))
++
+         self._window_index: list[tuple[int, int]] = []
+         for episode_index, episode_length in enumerate(self._episode_lengths):
+             for start in range(
+@@ -964,6 +982,31 @@ class RoboDojoDataset(BaseDataset):
+                 source_index = start + relative_index if relative_index < actual_length else episode_length - 1
+                 sampled_video.append(self._video_at(handle, source_index))
+ 
++            goal_frames_pil: list[Image.Image] = []
++            if self._goal_mode != "none" and self._goal_schedules is not None:
++                from stage1_goals import resolve_goal_indices
++
++                g_idxs = resolve_goal_indices(
++                    start,
++                    self._goal_schedules[episode_index],
++                    self._goal_mode,
++                    chunk_horizon=self.num_action_steps,
++                    advance_delta=5,
++                )
++                for g_idx in g_idxs:
++                    head_img = self._frame(handle, "cam_head", g_idx)
++                    if self.multiview:
++                        goal_frames_pil.append(
++                            assemble_multiview_layout(
++                                {"cam_head": head_img},
++                                ["cam_head", None, None],
++                                self.height,
++                                self.width,
++                            )
++                        )
++                    else:
++                        goal_frames_pil.append(crop_and_resize(head_img, self.height, self.width))
++
+         if actual_length < self.num_frames:
+             states = np.concatenate(
+                 [
+@@ -1010,7 +1053,7 @@ class RoboDojoDataset(BaseDataset):
+         return {
+             "video": sampled_video,
+             "vace_video": None,
+-            "first_frame_image": [sampled_video[0]],
++            "first_frame_image": [sampled_video[0], *goal_frames_pil],
+             "action": action,
+             "action_mask": action_mask,
+             "video_mask": video_mask,
+diff --git a/policy/OpenWAM/OpenWAM/openwam/model/architectures/base.py b/policy/OpenWAM/OpenWAM/openwam/model/architectures/base.py
+index 5aaaa4a..18b0ffb 100644
+--- a/policy/OpenWAM/OpenWAM/openwam/model/architectures/base.py
++++ b/policy/OpenWAM/OpenWAM/openwam/model/architectures/base.py
+@@ -1097,8 +1097,9 @@ class BaseWAMArchitecture(ABC, nn.Module):
+         inputs["latents"] = (1 - sigma_bc) * inputs["input_latents"] + sigma_bc * video_noise
+         video_target = video_noise - inputs["input_latents"]
+ 
+-        if inputs.get("first_frame_latents") is not None:
+-            inputs["latents"][:, :, 0:1] = inputs["first_frame_latents"]
++        ffl = inputs.get("first_frame_latents")
++        if ffl is not None:
++            inputs["latents"][:, :, : ffl.shape[2]] = ffl
+ 
+         # --- Prepare action noise ---
+         noisy_actions, action_target, action_timesteps, action_timestep_ids, action_sigmas, a_sigma_bc = (
+diff --git a/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan/conditioning.py b/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan/conditioning.py
+index 4dffc3e..f188568 100644
+--- a/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan/conditioning.py
++++ b/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan/conditioning.py
+@@ -104,13 +104,32 @@ def finalize_ti2v_first_frame_latents(inputs_shared: dict, first_frame_image, *,
+             inputs_shared["num_clean_prefix_frames"] = 0
+         return
+     inputs_shared["fuse_vae_embedding_in_latents"] = True
+-    inputs_shared["num_clean_prefix_frames"] = 0
+     ref_frames = first_frame_image if isinstance(first_frame_image, list) else [first_frame_image]
+-    ref_tensor = wan_encode.preprocess_video(ref_frames, encoder=encoder, dtype=dtype, device=device)
+-    ref_image_latents = wan_encode.encode_video(ref_tensor.to(device), vae=vae, encoder=encoder).to(
+-        dtype=dtype, device=device
+-    )
+-    inputs_shared["first_frame_latents"] = ref_image_latents
++    if len(ref_frames) <= 1:
++        inputs_shared["num_clean_prefix_frames"] = 0
++        ref_tensor = wan_encode.preprocess_video(ref_frames, encoder=encoder, dtype=dtype, device=device)
++        ref_image_latents = wan_encode.encode_video(ref_tensor.to(device), vae=vae, encoder=encoder).to(
++            dtype=dtype, device=device
++        )
++        inputs_shared["first_frame_latents"] = ref_image_latents
++    else:
++        # Encode obs + K goal frames independently as 1-frame clips so each yields 1 clean spatial latent
++        single_tensors = [
++            wan_encode.preprocess_video([img], encoder=encoder, dtype=dtype, device=device) for img in ref_frames
++        ]
++        stacked = torch.cat(single_tensors, dim=0).to(device)  # (1+K, 3, 1, H, W)
++        lats = wan_encode.encode_video(stacked, vae=vae, encoder=encoder).to(dtype=dtype, device=device)
++        # (1+K, C, 1, H_lat, W_lat) -> (1, C, 1+K, H_lat, W_lat)
++        ref_image_latents = lats.squeeze(2).permute(1, 0, 2, 3).unsqueeze(0).contiguous()
++        extra_k = len(ref_frames) - 1
++        if "latents" in inputs_shared and inputs_shared["latents"] is not None:
++            base_noise = inputs_shared["latents"]
++            pad_noise = base_noise[:, :, :1].expand(-1, -1, extra_k, -1, -1).clone()
++            ext_noise = torch.cat([pad_noise, base_noise], dim=2)
++            inputs_shared["noise"] = ext_noise
++            inputs_shared["latents"] = ext_noise
++        inputs_shared["first_frame_latents"] = ref_image_latents
++        inputs_shared["num_clean_prefix_frames"] = len(ref_frames)
+ 
+ 
+ # ================================================================
+diff --git a/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan/variants/ti2v.py b/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan/variants/ti2v.py
+index ceedd09..5db19ad 100644
+--- a/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan/variants/ti2v.py
++++ b/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan/variants/ti2v.py
+@@ -1,27 +1,54 @@
+-"""TI2V variant: first frame is the clean conditioning latent."""
++"""TI2V variant: first frame (+ optional Stage 1 goal frames) as clean conditioning latents."""
+ 
+ from __future__ import annotations
+ 
++import torch
++
++from openwam.model.video_backbone.wan import encode as wan_encode
+ from openwam.model.video_backbone.wan.variants.base import WanVariant
+ 
+ 
+ class TI2VVariant(WanVariant):
+-    """wan22_ti2v_5b. ``latent[0]`` is the encoded clean first frame; the
+-    ``seperated_timestep`` path pins t=0 on frame-0 tokens and the loss skips it.
+-    ``fuse_vae_embedding_in_latents`` is only enabled when a reference frame is
+-    actually provided."""
++    """wan22_ti2v_5b. ``latent[0..K]`` are encoded clean conditioning frames;
++    ``seperated_timestep`` pins t=0 on clean prefix tokens and the loss skips them."""
+ 
+     needs_first_frame_skip = True
+ 
+-    def build_train_conditioning(self, bb, *, input_latents, ref_images, **kw) -> dict:
+-        # Extract latent[0] from the already-encoded video latents (no second
+-        # VAE call, no prepend). ``base.compute_loss`` clean-replaces
+-        # ``latents[:, :, 0:1]`` with this on every step so the DiT sees
+-        # [clean ref, noisy 1..T_lat-1]; ``_compute_video_loss`` trims frame 0.
++    def build_train_conditioning(self, bb, *, input_latents, ref_images, device, dtype, **kw) -> dict:
+         has_ref = ref_images is not None and ref_images[0] is not None
+         if not has_ref:
+             return {}
++
++        first_refs = [r if isinstance(r, (list, tuple)) else [r] for r in ref_images]
++        num_extra_goals = len(first_refs[0]) - 1
++        if num_extra_goals <= 0:
++            return {
++                "first_frame_latents": input_latents[:, :, 0:1].clone(),
++                "fuse_vae_embedding_in_latents": True,
++            }
++
++        # Encode all B * K goal frames as 1-frame clips in a single batched VAE forward pass
++        B = input_latents.shape[0]
++        flat_goal_tensors = []
++        for b_idx in range(B):
++            if len(first_refs[b_idx]) - 1 != num_extra_goals:
++                raise ValueError("All samples in batch must carry the same number of goal images.")
++            for g_img in first_refs[b_idx][1:]:
++                flat_goal_tensors.append(
++                    wan_encode.preprocess_video([g_img], encoder=bb.video_encoder, dtype=bb.dtype, device=bb.device)
++                )
++        stacked_goals = torch.cat(flat_goal_tensors, dim=0)  # (B * K, 3, 1, H, W)
++        goal_lats = wan_encode.encode_video(stacked_goals, vae=bb.vae, encoder=bb.video_encoder).to(
++            dtype=dtype, device=device
++        )  # (B * K, C, 1, H_lat, W_lat)
++        _, c_dim, _, h_lat, w_lat = goal_lats.shape
++        goal_lats = goal_lats.view(B, num_extra_goals, c_dim, h_lat, w_lat).permute(0, 2, 1, 3, 4).contiguous()
++
++        clean_prefix = torch.cat([input_latents[:, :, 0:1], goal_lats], dim=2)  # (B, C, 1+K, H_lat, W_lat)
++        ext_input_latents = torch.cat([clean_prefix, input_latents[:, :, 1:]], dim=2)
+         return {
+-            "first_frame_latents": input_latents[:, :, 0:1].clone(),
++            "input_latents": ext_input_latents,
++            "first_frame_latents": clean_prefix.clone(),
++            "num_clean_prefix_frames": 1 + num_extra_goals,
+             "fuse_vae_embedding_in_latents": True,
+         }
+diff --git a/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan_backbone.py b/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan_backbone.py
+index ede75fa..7c99761 100644
+--- a/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan_backbone.py
++++ b/policy/OpenWAM/OpenWAM/openwam/model/video_backbone/wan_backbone.py
+@@ -243,8 +243,9 @@ class WanBase(VideoBackbone):
+ 
+         if mode == "first_frame_causal":
+             video_mask = torch.ones((video_seq_len, video_seq_len), dtype=torch.bool, device=device)
+-            first_frame_tokens = min(video_tokens_per_frame, video_seq_len)
+-            # First-frame rows attend only to first-frame keys; later rows stay True.
++            n_clean = max(int(getattr(self, "_active_clean_frames", 1) or 1), 1)
++            first_frame_tokens = min(n_clean * video_tokens_per_frame, video_seq_len)
++            # Clean prefix rows attend only to clean prefix keys; noisy rows attend everywhere.
+             video_mask[:first_frame_tokens, first_frame_tokens:] = False
+             return video_mask
+ 
+@@ -361,6 +362,7 @@ class WanBase(VideoBackbone):
+         control_camera_latents_input = kw.get("control_camera_latents_input")
+         fuse_vae_embedding_in_latents = kw.get("fuse_vae_embedding_in_latents", False)
+         num_clean_prefix_frames = kw.get("num_clean_prefix_frames", 0)
++        self._active_clean_frames = max(int(num_clean_prefix_frames or 0), 1)
+         use_gradient_checkpointing = kw.get("use_gradient_checkpointing", False)
+         use_gradient_checkpointing_offload = kw.get("use_gradient_checkpointing_offload", False)
+         force_per_token_t_mod = bool(kw.get("force_per_token_t_mod", False))
+@@ -804,7 +806,7 @@ class WanBase(VideoBackbone):
+         )
+ 
+         return {
+-            "input_latents": input_latents,
++            "input_latents": cond.get("input_latents", input_latents),
+             "context": context,
+             "seq_lens": seq_lens,
+             "height": height,
+diff --git a/policy/OpenWAM/deploy.py b/policy/OpenWAM/deploy.py
+index 088a1fb..fba1331 100644
+--- a/policy/OpenWAM/deploy.py
++++ b/policy/OpenWAM/deploy.py
+@@ -2,6 +2,7 @@ from XPolicyLab.utils.action_chunks import validate_action_batch, validate_actio
+ 
+ 
+ def eval_one_episode(TASK_ENV, model_client):
++    TASK_ENV.action_type = "ee"
+     model_client.call(func_name="reset")
+ 
+     while not TASK_ENV.is_episode_end():  # Check whether the episode ends
+@@ -21,6 +22,7 @@ def eval_one_episode(TASK_ENV, model_client):
+ 
+ 
+ def eval_one_episode_batch(TASK_ENV, model_client):
++    TASK_ENV.action_type = "ee"
+     model_client.call(func_name="reset")
+ 
+     while not TASK_ENV.is_episode_end():  # Check whether the episode ends
+diff --git a/policy/OpenWAM/model.py b/policy/OpenWAM/model.py
+index 496f229..3841a57 100644
+--- a/policy/OpenWAM/model.py
++++ b/policy/OpenWAM/model.py
+@@ -27,6 +27,7 @@ dit_cache off, compile off, decode_video off, sync executor.
+ 
+ from __future__ import annotations
+ 
++import os
+ import sys
+ from collections.abc import Mapping
+ from pathlib import Path
+@@ -38,6 +39,10 @@ from XPolicyLab.model_template import ModelTemplate
+ from XPolicyLab.utils.checkpoint_resolver import resolve_checkpoint_root
+ from XPolicyLab.utils.process_data import get_robot_action_dim_info
+ 
++_GOAL_EXP_DIR = "/data/yxl/repos/goal_exp"
++if _GOAL_EXP_DIR not in sys.path:
++    sys.path.insert(0, _GOAL_EXP_DIR)
++
+ POLICY_DIR = Path(__file__).resolve().parent
+ # Vendored OpenWAM source tree (weights excluded).
+ VENDORED_OPENWAM_ROOT = POLICY_DIR / "OpenWAM"
+@@ -86,6 +91,15 @@ def _resolve_ckpt_dir(model_cfg: dict) -> Path:
+         must_exist=True,
+     )
+     if not (root / "config.yaml").is_file():
++        subdirs_with_weights = sorted(
++            p for p in root.iterdir()
++            if p.is_dir() and (p / "config.yaml").is_file() and list(p.glob("checkpoint_step_*.safetensors"))
++        )
++        if subdirs_with_weights:
++            return subdirs_with_weights[-1]
++        subdirs = sorted(p for p in root.iterdir() if p.is_dir() and (p / "config.yaml").is_file())
++        if subdirs:
++            return subdirs[-1]
+         raise FileNotFoundError(f"checkpoint dir has no config.yaml: {root}")
+     return root
+ 
+@@ -206,7 +220,7 @@ class Model(ModelTemplate):
+         self._calibration = arx_x5_calibration()
+ 
+         self.default_instruction = str(self.model_cfg.get("default_instruction") or "follow the instruction")
+-        replan = self.model_cfg.get("replan_steps")
++        replan = os.environ.get("OPENWAM_REPLAN_STEPS") or self.model_cfg.get("replan_steps")
+         self.replan_steps = None if _is_none_like(replan) else int(replan)
+         if self.replan_steps is not None and self.replan_steps <= 0:
+             raise ValueError(f"replan_steps must be positive or null, got {self.replan_steps}")
+@@ -215,6 +229,42 @@ class Model(ModelTemplate):
+         self._batch: dict[int, dict] = {}
+         self._order: list[int] = []
+ 
++        self.goal_mode = str(os.environ.get("STAGE1_GOAL_MODE") or self.model_cfg.get("goal_mode") or "").strip()
++        if not self.goal_mode:
++            ckpt_str = str(self.model_cfg.get("ckpt_name") or self.model_cfg.get("ckpt_dir") or "")
++            for tag, gm in [
++                ("exp01_none", "none"),
++                ("exp11_half", "fixed_half"),
++                ("exp12_chunk", "fixed_chunk"),
++                ("exp13_kf", "kinematic_kf"),
++                ("exp14_subtask", "semantic_subtask"),
++                ("exp15_dual", "dual_scale"),
++            ]:
++                if tag in ckpt_str:
++                    self.goal_mode = gm
++                    break
++            else:
++                self.goal_mode = "none"
++
++        self._oracle_bank = None
++        if self.goal_mode != "none":
++            from stage1_goals import OracleReferenceBank
++
++            task_name = str(self.model_cfg.get("task_name") or "swap_blocks")
++            ref_dir = Path(
++                os.environ.get(
++                    "STAGE1_ORACLE_REF_DIR",
++                    f"/data/yxl/datasets/RoboDojo/oracle_ref_bank/{task_name}",
++                )
++            )
++            ref_files = sorted(ref_dir.glob("episode_*.hdf5"))
++            if not ref_files:
++                ref_files = sorted(
++                    Path(f"/data/yxl/datasets/RoboDojo/data/RoboDojo/{task_name}/arx_x5/data").glob("episode_*.hdf5")
++                )
++            print(f"[OpenWAM] Oracle Goal enabled: mode={self.goal_mode}, ref_episodes={len(ref_files)}")
++            self._oracle_bank = OracleReferenceBank(ref_files)
++
+         self.allow_dummy_policy = _is_true(self.model_cfg.get("allow_dummy_policy", False))
+         self._engine = None
+         self._wam_policy = None
+@@ -311,6 +361,11 @@ class Model(ModelTemplate):
+         if not isinstance(state, Mapping):
+             raise ValueError("obs['state'] must be a mapping")
+         eef20 = self._state_to_eef20(state)
++        l_xyz = _validated_pose(state["left_ee_pose"], "left_ee_pose")[:3]
++        r_xyz = _validated_pose(state["right_ee_pose"], "right_ee_pose")[:3]
++        l_g = _validated_gripper(state["left_ee_joint_state"], "left_ee_joint_state")
++        r_g = _validated_gripper(state["right_ee_joint_state"], "right_ee_joint_state")
++        eef8 = np.concatenate([l_xyz, l_g, r_xyz, r_g]).astype(np.float32)
+ 
+         instruction = _decode_instruction(
+             obs.get("instruction", obs.get("task_instruction")), self.default_instruction
+@@ -319,14 +374,35 @@ class Model(ModelTemplate):
+             "images": images,
+             "prompt": self._format_prompt(instruction),
+             "state": eef20.astype(np.float32).tolist(),
++            "_eef8": eef8,
++            "_env_idx": int(obs.get("env_idx", 0)),
+         }
+ 
+     def _conditions(self, payload: dict) -> dict:
+         """OpenWAM server-equivalent preprocessing: compose multiview + wrap."""
+-        obs = self._preprocessor.preprocess(dict(payload))
++        clean_payload = {k: v for k, v in payload.items() if not k.startswith("_")}
++        obs = self._preprocessor.preprocess(clean_payload)
++        first_frames = [obs["image"]]
++        if self._oracle_bank is not None and self.goal_mode != "none":
++            from PIL import Image
++            from openwam.dataloader.transforms.multiview import assemble_multiview_layout
++
++            head_rgb = np.asarray(payload["images"]["head_camera"])
++            goals = self._oracle_bank.get_goal_images(
++                head_rgb,
++                goal_mode=self.goal_mode,
++                chunk_horizon=32,
++                advance_delta=5,
++                eef8=payload.get("_eef8"),
++                env_idx=int(payload.get("_env_idx", 0)),
++            )
++            w, h = obs["image"].size
++            for g_arr in goals:
++                g_pil = Image.fromarray(g_arr, mode="RGB")
++                first_frames.append(assemble_multiview_layout({"cam_head": g_pil}, ["cam_head", None, None], h, w))
+         cond = {
+             "observation": obs,
+-            "first_frame_image": [obs["image"]],
++            "first_frame_image": first_frames,
+             "prompt": obs["prompt"],
+         }
+         if obs.get("state") is not None:
+@@ -430,3 +506,5 @@ class Model(ModelTemplate):
+     def reset(self):
+         self._batch = {}
+         self._order = []
++        if getattr(self, "_oracle_bank", None) is not None:
++            self._oracle_bank.reset_all()
+diff --git a/policy/Pi_05/deploy.yml b/policy/Pi_05/deploy.yml
+index 7c2f1cd..6bcdcae 100644
+--- a/policy/Pi_05/deploy.yml
++++ b/policy/Pi_05/deploy.yml
+@@ -8,7 +8,7 @@ env_cfg_type: null
+ seed: null
+ eval_batch: true
+ 
+-checkpoint_num: 59999
++checkpoint_num: 1999
+ result_dir: "./results/pi05/"
+ obs_transform_pipeline: "xspark-v1.0"
+ 
+@@ -17,6 +17,6 @@ action_type: joint
+ policy_uv_env_path: openpi
+ # Must match the config used by train.sh (default OPENPI_TRAIN_CONFIG_NAME).
+ train_config_name: pi05_base_aloha_full_sim_arx-x5_seed_0
+-repo_id: arx_x5_sim
++repo_id: swap_blocks_joint
+ 
+ port: 6000
+diff --git a/policy/Pi_05/model.py b/policy/Pi_05/model.py
+index b7ffe70..992a7af 100644
+--- a/policy/Pi_05/model.py
++++ b/policy/Pi_05/model.py
+@@ -26,6 +26,29 @@ from XPolicyLab.utils.process_data import (
+ _POLICY_DIR = Path(__file__).resolve().parent
+ _CHECKPOINTS_DIR = _POLICY_DIR / "checkpoints"
+ 
++_GOAL_EXP_DIR = "/data/yxl/repos/goal_exp"
++if _GOAL_EXP_DIR not in sys.path:
++    sys.path.insert(0, _GOAL_EXP_DIR)
++
++
++def _infer_goal_mode_from_cfg(model_cfg: dict[str, Any]) -> str:
++    explicit = os.environ.get("STAGE1_GOAL_MODE") or model_cfg.get("goal_mode")
++    if explicit:
++        return str(explicit)
++    cfg_name = str(os.environ.get("OPENPI_TRAIN_CONFIG_NAME") or model_cfg.get("train_config_name") or "")
++    mapping = {
++        "exp01_none": "none",
++        "exp11_half": "fixed_half",
++        "exp12_chunk": "fixed_chunk",
++        "exp13_kf": "kinematic_kf",
++        "exp14_subtask": "semantic_subtask",
++        "exp15_dual": "dual_scale",
++    }
++    for k, v in mapping.items():
++        if k in cfg_name:
++            return v
++    return "none"
++
+ 
+ def _extract_step_number(value: Any) -> int | None:
+     matches = [part for part in str(value).split("/") if part]
+@@ -61,7 +84,7 @@ def _resolve_pi05_model_root(model_cfg: dict[str, Any]) -> Path:
+     if not candidate_dirs:
+         return checkpoint_root
+ 
+-    checkpoint_num = model_cfg.get("checkpoint_num")
++    checkpoint_num = os.environ.get("OPENPI_CHECKPOINT_NUM") or model_cfg.get("checkpoint_num")
+     desired_step = _extract_step_number(checkpoint_num)
+     if desired_step is not None:
+         normalized = str(desired_step)
+@@ -95,19 +118,44 @@ class Model(ModelTemplate):
+         )
+         self.observation_window: dict[str, Any] | None = None
+         self._latest_env_idx_list: list[int] = [0]
++        self.goal_mode = _infer_goal_mode_from_cfg(model_cfg)
++        self._oracle_bank = None
++        if self.goal_mode != "none":
++            from stage1_goals import OracleReferenceBank
++
++            ref_dir = Path(
++                os.environ.get(
++                    "STAGE1_ORACLE_REF_DIR",
++                    f"/data/yxl/datasets/RoboDojo/oracle_ref_bank/{self.task_name}",
++                )
++            )
++            ref_files = sorted(ref_dir.glob("episode_*.hdf5"))
++            if not ref_files:
++                ref_files = sorted(
++                    Path(f"/data/yxl/datasets/RoboDojo/data/RoboDojo/{self.task_name}/arx_x5/data").glob(
++                        "episode_*.hdf5"
++                    )
++                )
++            print(f"[Pi_05] Oracle Goal enabled: mode={self.goal_mode}, ref_episodes={len(ref_files)}")
++            self._oracle_bank = OracleReferenceBank(ref_files)
+ 
+         self.policy = self.get_model(model_cfg=model_cfg)
+         self.model = self.policy
+ 
+     def get_model(self, model_cfg: dict[str, Any]):
+-        train_config_name = model_cfg.get("train_config_name", "pi05_aloha")
+-        repo_id = model_cfg.get("repo_id", "1118")
++        train_config_name = os.environ.get("OPENPI_TRAIN_CONFIG_NAME") or model_cfg.get(
++            "train_config_name", "pi05_aloha"
++        )
++        repo_id = os.environ.get("OPENPI_NORM_ASSET_ID") or model_cfg.get("repo_id", "1118")
+         model_root = _resolve_pi05_model_root(model_cfg)
+ 
+         config = _config.get_config(train_config_name)
+         norm_stats = None
+         if repo_id is not None:
+-            norm_stats = _normalize.load(model_root / "assets" / str(repo_id))
++            cand_norm = model_root / "assets" / str(repo_id)
++            if not cand_norm.exists():
++                cand_norm = Path("/data/yxl/datasets/lerobot_cache/pi05_norm_stats") / str(repo_id)
++            norm_stats = _normalize.load(cand_norm)
+ 
+         return _policy_config.create_trained_policy(config, str(model_root), norm_stats=norm_stats)
+ 
+@@ -115,10 +163,11 @@ class Model(ModelTemplate):
+         self.update_obs_batch([obs])
+ 
+     def update_obs_batch(self, obs_list):
+-        self._latest_env_idx_list = [obs.get("env_idx", index) for index, obs in enumerate(obs_list)]
+-        encoded_obs_list = [
+-            encode_obs(obs, self.action_type, self.robot_action_dim_info) for obs in obs_list
+-        ]
++        self._latest_env_idx_list = [int(obs.get("env_idx", index)) for index, obs in enumerate(obs_list)]
++        encoded_obs_list = []
++        for index, obs in enumerate(obs_list):
++            enc = encode_obs(obs, self.action_type, self.robot_action_dim_info)
++            encoded_obs_list.append(enc)
+         self.observation_window = stack_obs(encoded_obs_list)
+ 
+     def get_action(self, **kwargs):
+@@ -130,12 +179,32 @@ class Model(ModelTemplate):
+             raise AssertionError("update_obs or update_obs_batch first!")
+ 
+         env_idx_list = env_idx_list or self._latest_env_idx_list
+-        # actions = self.policy.infer(self.observation_window, **kwargs)["actions"]
+         action_list = []
+ 
+-        for batch_index, _ in enumerate(env_idx_list):
++        for batch_index, env_idx in enumerate(env_idx_list):
+             single_observation = slice_stacked_obs(self.observation_window, batch_index)
++            if self._oracle_bank is not None and self.goal_mode != "none":
++                cam_head_hwc = np.transpose(single_observation["images"]["cam_high"], (1, 2, 0))
++                goals = self._oracle_bank.get_goal_images(
++                    cam_head_hwc,
++                    goal_mode=self.goal_mode,
++                    chunk_horizon=50,
++                    advance_delta=5,
++                    joint14=single_observation["state"],
++                    env_idx=int(env_idx),
++                )
++                single_observation = {
++                    **single_observation,
++                    "images": dict(single_observation["images"]),
++                }
++                if len(goals) >= 1:
++                    single_observation["images"]["cam_goal"] = ensure_chw_uint8(goals[0])
++                if len(goals) >= 2:
++                    single_observation["images"]["cam_goal_sub"] = ensure_chw_uint8(goals[1])
+             actions = self.policy.infer(single_observation, **kwargs)["actions"]
++            replan_env = os.environ.get("PI05_REPLAN_STEPS")
++            if replan_env:
++                actions = actions[: max(1, int(replan_env))]
+             if self.robot_action_dim_info is None:
+                 action_list.append(actions)
+             else:
+@@ -153,6 +222,8 @@ class Model(ModelTemplate):
+     def reset(self):
+         self.observation_window = None
+         self._latest_env_idx_list = [0]
++        if getattr(self, "_oracle_bank", None) is not None:
++            self._oracle_bank.reset_all()
+ 
+     def reset_obsrvationwindows(self):
+         self.reset()
+@@ -187,13 +258,10 @@ def encode_obs(observation, action_type, robot_action_dim_info):
+ 
+ 
+ def stack_obs(obs_list: list[dict[str, Any]]) -> dict[str, Any]:
++    img_keys = list(obs_list[0]["images"].keys())
+     return {
+         "state": np.stack([obs["state"] for obs in obs_list], axis=0),
+-        "images": {
+-            "cam_high": np.stack([obs["images"]["cam_high"] for obs in obs_list], axis=0),
+-            "cam_left_wrist": np.stack([obs["images"]["cam_left_wrist"] for obs in obs_list], axis=0),
+-            "cam_right_wrist": np.stack([obs["images"]["cam_right_wrist"] for obs in obs_list], axis=0),
+-        },
++        "images": {k: np.stack([obs["images"][k] for obs in obs_list], axis=0) for k in img_keys},
+         "prompt": [obs["prompt"] for obs in obs_list],
+     }
+ 
+@@ -201,11 +269,7 @@ def stack_obs(obs_list: list[dict[str, Any]]) -> dict[str, Any]:
+ def slice_stacked_obs(obs: dict[str, Any], batch_index: int) -> dict[str, Any]:
+     return {
+         "state": obs["state"][batch_index],
+-        "images": {
+-            "cam_high": obs["images"]["cam_high"][batch_index],
+-            "cam_left_wrist": obs["images"]["cam_left_wrist"][batch_index],
+-            "cam_right_wrist": obs["images"]["cam_right_wrist"][batch_index],
+-        },
++        "images": {k: v[batch_index] for k, v in obs["images"].items()},
+         "prompt": obs["prompt"][batch_index],
+     }
+ 
+diff --git a/policy/Pi_05/openpi/pyproject.toml b/policy/Pi_05/openpi/pyproject.toml
+index b1cd618..9d3c6ad 100644
+--- a/policy/Pi_05/openpi/pyproject.toml
++++ b/policy/Pi_05/openpi/pyproject.toml
+@@ -58,6 +58,7 @@ dev = [
+ ]
+ 
+ [tool.uv]
++build-constraint-dependencies = ["setuptools<80"]
+ override-dependencies = [
+     "ml-dtypes==0.4.1",
+     "numpy>=1.22.4,<2.0.0",
+diff --git a/policy/Pi_05/openpi/scripts/process_data.py b/policy/Pi_05/openpi/scripts/process_data.py
+index fa166f5..615d33c 100644
+--- a/policy/Pi_05/openpi/scripts/process_data.py
++++ b/policy/Pi_05/openpi/scripts/process_data.py
+@@ -1,20 +1,17 @@
+-import os
+-import numpy as np
+-import shutil
+ import argparse
+-import cv2
+-import h5py
+ import dataclasses
++import os
+ from pathlib import Path
++import shutil
+ from typing import Any, Literal
+-import random
+-from tqdm import tqdm
+ 
+-from XPolicyLab.utils.load_file import load_yaml, load_json
+-from XPolicyLab.utils.process_data import decode_image_bit
++import cv2
++import h5py
++import numpy as np
++from tqdm import tqdm
+ 
+-from lerobot.common.datasets.lerobot_dataset import HF_LEROBOT_HOME
+-from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
++from lerobot.datasets.lerobot_dataset import HF_LEROBOT_HOME, LeRobotDataset
++from XPolicyLab.utils.load_file import load_json, load_yaml
+ 
+ ROOT_PATH = Path(__file__).parent.parent.parent.parent.parent
+ 
+@@ -24,17 +21,28 @@ CAMERA_ALIASES = {
+     "cam_right_wrist": "cam_right_wrist",
+ }
+ 
++
+ @dataclasses.dataclass(frozen=True)
+ class DatasetConfig:
+     use_videos: bool = False
+     tolerance_s: float = 0.0001
+     image_writer_processes: int = 0
+-    image_writer_threads: int = 1
++    image_writer_threads: int = 16
+     video_backend: str | None = None
+ 
+ 
+ DEFAULT_DATASET_CONFIG = DatasetConfig()
+ 
++
++def _decode_jpeg_array(ds: h5py.Dataset) -> list[np.ndarray]:
++    raw_list = ds[:]
++    out = []
++    for raw in raw_list:
++        bgr = cv2.imdecode(np.frombuffer(bytes(raw), dtype=np.uint8), cv2.IMREAD_COLOR)
++        out.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
++    return out
++
++
+ def create_empty_dataset(
+     repo_id: str,
+     robot_type: str,
+@@ -44,40 +52,40 @@ def create_empty_dataset(
+     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
+     robot_action_dim_info: dict = None,
+ ) -> LeRobotDataset:
+-    
+-    MOTORS = [
++    motors = [
+         *[f"left_{i}" for i in range(robot_action_dim_info["arm_dim"][0])],
+         *[f"left_ee_{i}" for i in range(robot_action_dim_info["ee_dim"][0])],
+         *[f"right_{i}" for i in range(robot_action_dim_info["arm_dim"][1])],
+-        *[f"right_ee_{i}" for i in range(robot_action_dim_info["ee_dim"][1])]
++        *[f"right_ee_{i}" for i in range(robot_action_dim_info["ee_dim"][1])],
+     ]
+ 
+     features = {
+         "observation.state": {
+             "dtype": "float32",
+-            "shape": (len(MOTORS),),
+-            "names": MOTORS,
++            "shape": (len(motors),),
++            "names": motors,
+         },
+         "action": {
+             "dtype": "float32",
+-            "shape": (len(MOTORS),),
+-            "names": [MOTORS],
++            "shape": (len(motors),),
++            "names": motors,
+         },
+     }
+ 
+     for camera_name in CAMERA_ALIASES.values():
+         features[f"observation.images.{camera_name}"] = {
+             "dtype": mode,
+-            "shape": (3, 480, 640),
++            "shape": (480, 640, 3),
+             "names": ["height", "width", "channels"],
+         }
+ 
+-    output_path = HF_LEROBOT_HOME / repo_id
++    output_path = Path(os.environ.get("HF_LEROBOT_HOME", str(HF_LEROBOT_HOME))) / repo_id
+     if output_path.exists():
+         shutil.rmtree(output_path)
+ 
+     return LeRobotDataset.create(
+         repo_id=repo_id,
++        root=output_path,
+         fps=fps,
+         robot_type=robot_type,
+         features=features,
+@@ -88,148 +96,132 @@ def create_empty_dataset(
+         video_backend=dataset_config.video_backend,
+     )
+ 
+-def _load_compressed_images(group: h5py.Group, key: str) -> np.ndarray:
+-    return np.asarray(decode_image_bit(group[key]))
+ 
+-def _make_action_from_state(state: np.ndarray) -> np.ndarray:
+-    action = np.empty_like(state, dtype=np.float32)
+-    if len(state) == 1:
+-        action[0] = state[0]
+-        return action
+-
+-    action[:-1] = state[1:]
+-    action[-1] = state[-1]
+-    return action
+-
+-def load_data(ep_path) -> dict[str, Any]:
++def load_data(ep_path: Path, default_instruction: str) -> dict[str, Any]:
+     with h5py.File(ep_path, "r") as ep:
+-        right_state = np.concatenate(
+-            [ep["state/right_arm_joint_states"][:], ep["state/right_ee_joint_states"][:][:, None]],
++        left_state = np.concatenate(
++            [
++                ep["state/left_arm_joint_states"][:],
++                ep["state/left_ee_joint_states"][:].reshape(-1, 1),
++            ],
+             axis=1,
+         )
+-        left_state = np.concatenate(
+-            [ep["state/left_arm_joint_states"][:], ep["state/left_ee_joint_states"][:][:, None]],
++        right_state = np.concatenate(
++            [
++                ep["state/right_arm_joint_states"][:],
++                ep["state/right_ee_joint_states"][:].reshape(-1, 1),
++            ],
+             axis=1,
+         )
+         state = np.concatenate([left_state, right_state], axis=1).astype(np.float32)
+-        action = _make_action_from_state(state)
++
++        left_act = np.concatenate(
++            [
++                ep["action/left_arm_joint_states"][:],
++                ep["action/left_ee_joint_states"][:].reshape(-1, 1),
++            ],
++            axis=1,
++        )
++        right_act = np.concatenate(
++            [
++                ep["action/right_arm_joint_states"][:],
++                ep["action/right_ee_joint_states"][:].reshape(-1, 1),
++            ],
++            axis=1,
++        )
++        action = np.concatenate([left_act, right_act], axis=1).astype(np.float32)
+ 
+         images = {}
+         for source_name, output_name in CAMERA_ALIASES.items():
+             if source_name in ep["vision"]:
+-                images[output_name] = _load_compressed_images(ep["vision"][source_name], "colors")
+-        try:
+-            instructions = ep["instructions"]
+-        except KeyError:
+-            instructions = None
++                images[output_name] = _decode_jpeg_array(ep["vision"][source_name]["colors"])
++
++        instr = default_instruction
++        if "instruction" in ep:
++            val = ep["instruction"][()]
++            if isinstance(val, bytes):
++                val = val.decode("utf-8")
++            elif isinstance(val, np.ndarray) and val.size > 0:
++                v0 = val.flat[0]
++                val = v0.decode("utf-8") if isinstance(v0, bytes) else str(v0)
++            instr = str(val)
+ 
+     return {
+         "images": images,
+         "state": state,
+         "action": action,
+-        "velocity": None,
+-        "effort": None,
+-        "timestamps": None,
+-        "instructions": instructions,
++        "instruction": instr,
+     }
+ 
++
+ def main():
+-    parser = argparse.ArgumentParser(description="Process some episodes.")
+-    parser.add_argument("bench_name", type=str, help="Dataset bench name (e.g., RoboDojo)")
+-    parser.add_argument("ckpt_name", type=str, help="Run name; also selects raw task dir under data/<bench>/")
+-    parser.add_argument("env_cfg_type", type=str, help="Environment config type (e.g., arx_x5)")
+-    parser.add_argument("action_type", type=str, help="Action type for artifact naming (e.g., joint)")
+-    parser.add_argument(
+-        "expert_data_num",
+-        type=str,
+-        nargs="?",
+-        default=None,
+-        help="Optional number of episodes to process; non-numeric values are treated as raw_task_dirs.",
+-    )
+-    parser.add_argument(
+-        "raw_task_dirs",
+-        type=str,
+-        nargs="?",
+-        default=None,
+-        help="Optional raw task dir or comma-separated dirs under data/<bench>/; defaults to ckpt_name.",
+-    )
+-    parser.add_argument(
+-        "--mode",
+-        type=str,
+-        choices=["video", "image"],
+-        default="image",
+-        help="Whether to store images as videos or individual image files",
+-    )
++    parser = argparse.ArgumentParser(description="Convert RoboDojo HDF5 episodes to LeRobot dataset.")
++    parser.add_argument("bench_name", type=str)
++    parser.add_argument("ckpt_name", type=str)
++    parser.add_argument("env_cfg_type", type=str)
++    parser.add_argument("action_type", type=str)
++    parser.add_argument("expert_data_num", type=str, nargs="?", default=None)
++    parser.add_argument("raw_task_dirs", type=str, nargs="?", default=None)
++    parser.add_argument("--mode", type=str, choices=["video", "image"], default="image")
+     parser.add_argument(
+         "--instruction",
+         type=str,
+-        default="Do your job.",
+-        help="Default instruction when not present in HDF5",
++        default="Swap the two blocks using the empty mat, pressing the button after each move.",
+     )
+     args = parser.parse_args()
+ 
+-    bench_name = args.bench_name
+-    ckpt_name = args.ckpt_name
+-    env_cfg_type = args.env_cfg_type
+-    action_type = args.action_type
+-    repo_id = f"{bench_name}-{ckpt_name}-{env_cfg_type}-{action_type}"
+-    mode = args.mode
+-    instruction = args.instruction
++    repo_id = f"{args.bench_name}-{args.ckpt_name}-{args.env_cfg_type}-{args.action_type}"
+     expert_data_num = None
+     raw_task_dirs_arg = args.raw_task_dirs
+     if args.expert_data_num is not None:
+         try:
+             expert_data_num = int(args.expert_data_num)
+         except ValueError:
+-            if args.raw_task_dirs is not None:
+-                raise ValueError("raw_task_dirs was provided twice.") from None
+             raw_task_dirs_arg = args.expert_data_num
+-    raw_task_dirs = [item.strip() for item in (raw_task_dirs_arg or ckpt_name).split(",") if item.strip()]
+-
+-    env_cfg = load_yaml(os.path.join(ROOT_PATH, "./env_cfg", f"{env_cfg_type}.yml"))
+-    robot_type = env_cfg['config']['robot']
++    raw_task_dirs = [item.strip() for item in (raw_task_dirs_arg or args.ckpt_name).split(",") if item.strip()]
+ 
+-    robot_action_dim_info = robot_action_dim_info = load_json(os.path.join(ROOT_PATH, "env_cfg/robot", "_robot_info.json"))[robot_type]
++    env_cfg = load_yaml(os.path.join(ROOT_PATH, "./env_cfg", f"{args.env_cfg_type}.yml"))
++    robot_type = env_cfg["config"]["robot"]
++    robot_action_dim_info = load_json(os.path.join(ROOT_PATH, "env_cfg/robot", "_robot_info.json"))[robot_type]
+ 
+     dataset = create_empty_dataset(
+         repo_id=repo_id,
+         robot_type=robot_type,
+-        fps=50, # pi default to 50
+-        mode=mode,
++        fps=50,
++        mode=args.mode,
+         dataset_config=DEFAULT_DATASET_CONFIG,
+         robot_action_dim_info=robot_action_dim_info,
+     )
+ 
+     episode_files = []
+     for raw_task_dir in raw_task_dirs:
+-        load_data_dir = Path(ROOT_PATH) / "data" / str(bench_name) / raw_task_dir / str(env_cfg_type)
++        load_data_dir = Path(ROOT_PATH) / "data" / str(args.bench_name) / raw_task_dir / str(args.env_cfg_type)
+         task_episode_files = sorted(load_data_dir.glob("data/episode_*.hdf5"))
+         if not task_episode_files:
+             task_episode_files = sorted(load_data_dir.glob("*.hdf5"))
+         episode_files.extend(task_episode_files)
+     if expert_data_num is not None:
+         episode_files = episode_files[:expert_data_num]
+-    for ep_file in tqdm(episode_files, desc="Processing episodes", unit="episode"):
+-        try:
+-            data = load_data(ep_file)
+-            num_frames = data["state"].shape[0]
+-
+-            for i in range(num_frames):
+-                frame = {
+-                    "observation.state": data["state"][i],
+-                    "action": data["action"][i],
+-                    "task": instruction if data["instructions"] is None else random.choice(data["instructions"]),
+-                }
+-                for camera_name, images in data["images"].items():
+-                    frame[f"observation.images.{camera_name}"] = images[i]
+-
+-                dataset.add_frame(frame)
+-            
+-            dataset.save_episode()
+-            dataset.hf_dataset = dataset.create_hf_dataset()
+-            tqdm.write(f"Finished {ep_file.name} with {num_frames} frames")
+-        except Exception as e:
+-            tqdm.write(f"Error processing episode {ep_file}: {e}")
++
++    for ep_file in tqdm(episode_files, desc="Converting HDF5 -> LeRobot", unit="ep"):
++        data = load_data(ep_file, args.instruction)
++        num_frames = data["state"].shape[0]
++        for i in range(num_frames):
++            frame = {
++                "observation.state": data["state"][i],
++                "action": data["action"][i],
++                "task": data["instruction"],
++            }
++            for camera_name, images in data["images"].items():
++                frame[f"observation.images.{camera_name}"] = images[i]
++            dataset.add_frame(frame)
++        dataset.save_episode()
++        tqdm.write(f"Converted {ep_file.name} ({num_frames} frames)")
++
++    if hasattr(dataset, "finalize"):
++        dataset.finalize()
++    print(f"Successfully finalized LeRobot dataset: {repo_id} ({len(episode_files)} episodes)")
++
+ 
+ if __name__ == "__main__":
+     main()
+diff --git a/policy/Pi_05/openpi/scripts/train.py b/policy/Pi_05/openpi/scripts/train.py
+index de23e17..784f2d5 100644
+--- a/policy/Pi_05/openpi/scripts/train.py
++++ b/policy/Pi_05/openpi/scripts/train.py
+@@ -120,14 +120,17 @@ def init_train_state(
+     if resume:
+         return train_state_shape, state_sharding
+ 
+-    partial_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
++    with jax.default_device(jax.devices("cpu")[0]):
++        partial_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
+     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
++    partial_sharding = sharding.fsdp_sharding(partial_params, mesh)
++    partial_params = jax.device_put(partial_params, partial_sharding)
+ 
+     # Initialize the train state and mix in the partial params.
+     train_state = jax.jit(
+         init,
+         donate_argnums=(1,),  # donate the partial params buffer.
+-        in_shardings=replicated_sharding,
++        in_shardings=(replicated_sharding, partial_sharding),
+         out_shardings=state_sharding,
+     )(init_rng, partial_params)
+ 
+diff --git a/policy/Pi_05/openpi/src/openpi/models/pi0_config.py b/policy/Pi_05/openpi/src/openpi/models/pi0_config.py
+index 584d83f..34866c5 100644
+--- a/policy/Pi_05/openpi/src/openpi/models/pi0_config.py
++++ b/policy/Pi_05/openpi/src/openpi/models/pi0_config.py
+@@ -31,6 +31,8 @@ class Pi0Config(_model.BaseModelConfig):
+     pi05: bool = False
+     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
+     discrete_state_input: bool = None  # type: ignore
++    # Number of extra Goal RGB images concatenated into prefix tokens (0=none, 1=single goal, 2=dual-scale).
++    num_goal_images: int = 0
+ 
+     pytorch_compile_mode: str | None = "max-autotune"
+ 
+@@ -65,18 +67,24 @@ class Pi0Config(_model.BaseModelConfig):
+         image_spec = jax.ShapeDtypeStruct([batch_size, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
+         image_mask_spec = jax.ShapeDtypeStruct([batch_size], jnp.bool_)
+ 
++        images = {
++            "base_0_rgb": image_spec,
++            "left_wrist_0_rgb": image_spec,
++            "right_wrist_0_rgb": image_spec,
++        }
++        image_masks = {
++            "base_0_rgb": image_mask_spec,
++            "left_wrist_0_rgb": image_mask_spec,
++            "right_wrist_0_rgb": image_mask_spec,
++        }
++        for g_idx in range(self.num_goal_images):
++            images[f"goal_{g_idx}_rgb"] = image_spec
++            image_masks[f"goal_{g_idx}_rgb"] = image_mask_spec
++
+         with at.disable_typechecking():
+             observation_spec = _model.Observation(
+-                images={
+-                    "base_0_rgb": image_spec,
+-                    "left_wrist_0_rgb": image_spec,
+-                    "right_wrist_0_rgb": image_spec,
+-                },
+-                image_masks={
+-                    "base_0_rgb": image_mask_spec,
+-                    "left_wrist_0_rgb": image_mask_spec,
+-                    "right_wrist_0_rgb": image_mask_spec,
+-                },
++                images=images,
++                image_masks=image_masks,
+                 state=jax.ShapeDtypeStruct([batch_size, self.action_dim], jnp.float32),
+                 tokenized_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32),
+                 tokenized_prompt_mask=jax.ShapeDtypeStruct([batch_size, self.max_token_len], bool),
+diff --git a/policy/Pi_05/openpi/src/openpi/policies/aloha_policy.py b/policy/Pi_05/openpi/src/openpi/policies/aloha_policy.py
+index 94d7064..8c2a6ce 100644
+--- a/policy/Pi_05/openpi/src/openpi/policies/aloha_policy.py
++++ b/policy/Pi_05/openpi/src/openpi/policies/aloha_policy.py
+@@ -40,10 +40,18 @@ class AlohaInputs(transforms.DataTransformFn):
+     # If true, this will convert the joint and gripper values from the standard Aloha space to
+     # the space used by the pi internal runtime which was used to train the base model.
+     adapt_to_pi: bool = True
++    num_goal_images: int = 0
+ 
+     # The expected cameras names. All input cameras must be in this set. Missing cameras will be
+     # replaced with black images and the corresponding `image_mask` will be set to False.
+-    EXPECTED_CAMERAS: ClassVar[tuple[str, ...]] = ("cam_high", "cam_low", "cam_left_wrist", "cam_right_wrist")
++    EXPECTED_CAMERAS: ClassVar[tuple[str, ...]] = (
++        "cam_high",
++        "cam_low",
++        "cam_left_wrist",
++        "cam_right_wrist",
++        "cam_goal",
++        "cam_goal_sub",
++    )
+ 
+     def __call__(self, data: dict) -> dict:
+         data = _decode_aloha(data, adapt_to_pi=self.adapt_to_pi)
+@@ -67,6 +75,10 @@ class AlohaInputs(transforms.DataTransformFn):
+             "left_wrist_0_rgb": "cam_left_wrist",
+             "right_wrist_0_rgb": "cam_right_wrist",
+         }
++        if self.num_goal_images >= 1:
++            extra_image_names["goal_0_rgb"] = "cam_goal"
++        if self.num_goal_images >= 2:
++            extra_image_names["goal_1_rgb"] = "cam_goal_sub"
+         for dest, source in extra_image_names.items():
+             if source in in_images:
+                 images[dest] = in_images[source]
+diff --git a/policy/Pi_05/openpi/src/openpi/training/config.py b/policy/Pi_05/openpi/src/openpi/training/config.py
+index c6babbc..c2442bb 100644
+--- a/policy/Pi_05/openpi/src/openpi/training/config.py
++++ b/policy/Pi_05/openpi/src/openpi/training/config.py
+@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
+ import openpi.policies.aloha_policy as aloha_policy
+ import openpi.policies.droid_policy as droid_policy
+ import openpi.policies.libero_policy as libero_policy
++import openpi.policies.stage1_goal_transforms as stage1_goal_transforms
+ import openpi.policies.wuji_policy as wuji_policy
+ import openpi.shared.download as _download
+ import openpi.shared.normalize as _normalize
+@@ -245,6 +246,7 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
+     # the space used by the pi internal runtime which was used to train the base model. People who
+     # use standard Aloha data should set this to true.
+     adapt_to_pi: bool = False
++    num_goal_images: int = 0
+ 
+     # Repack transforms.
+     repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+@@ -266,7 +268,7 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
+     @override
+     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+         data_transforms = _transforms.Group(
+-            inputs=[aloha_policy.AlohaInputs(adapt_to_pi=self.adapt_to_pi)],
++            inputs=[aloha_policy.AlohaInputs(adapt_to_pi=self.adapt_to_pi, num_goal_images=self.num_goal_images)],
+             outputs=[aloha_policy.AlohaOutputs(adapt_to_pi=self.adapt_to_pi)],
+         )
+         if self.use_delta_joint_actions:
+@@ -768,6 +770,140 @@ _CONFIGS = [
+             decay_lr=5e-6,
+         ),
+     ),
++    *[
++        TrainConfig(
++            name=f"pi05_swap_blocks_{exp_tag}",
++            model=pi0_config.Pi0Config(pi05=True, num_goal_images=n_goals),
++            data=LeRobotAlohaDataConfig(
++                repo_id="RoboDojo-swap_blocks-arx_x5-joint",
++                num_goal_images=n_goals,
++                assets=AssetsConfig(
++                    assets_dir="/data/yxl/datasets/lerobot_cache/pi05_norm_stats",
++                    asset_id="swap_blocks_joint",
++                ),
++                repack_transforms=_transforms.Group(
++                    inputs=[
++                        *(
++                            [stage1_goal_transforms.InjectStage1GoalImages(goal_mode=g_mode, chunk_horizon=50)]
++                            if g_mode != "none"
++                            else []
++                        ),
++                        _transforms.RepackTransform(
++                            {
++                                "images": {
++                                    "cam_high": "observation.images.cam_high",
++                                    "cam_left_wrist": "observation.images.cam_left_wrist",
++                                    "cam_right_wrist": "observation.images.cam_right_wrist",
++                                    **({"cam_goal": "observation.images.cam_goal"} if n_goals >= 1 else {}),
++                                    **({"cam_goal_sub": "observation.images.cam_goal_sub"} if n_goals >= 2 else {}),
++                                },
++                                "state": "observation.state",
++                                "actions": "action",
++                                "prompt": "prompt",
++                            }
++                        ),
++                    ]
++                ),
++                base_config=DataConfig(
++                    prompt_from_task=True,
++                ),
++            ),
++            weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
++            seed=0,
++            batch_size=16,
++            num_workers=2,
++            fsdp_devices=2,
++            num_train_steps=2000,
++            log_interval=50,
++            save_interval=2000,
++            keep_period=2000,
++            wandb_enabled=False,
++            lr_schedule=_optimizer.CosineDecaySchedule(
++                warmup_steps=100,
++                peak_lr=2.5e-5,
++                decay_steps=2000,
++                decay_lr=2.5e-6,
++            ),
++        )
++        for exp_tag, g_mode, n_goals in [
++            ("exp01_none", "none", 0),
++            ("exp11_half", "fixed_half", 1),
++            ("exp12_chunk", "fixed_chunk", 1),
++            ("exp13_kf", "kinematic_kf", 1),
++            ("exp14_subtask", "semantic_subtask", 1),
++            ("exp15_dual", "dual_scale", 2),
++        ]
++    ],
++    *[
++        TrainConfig(
++            name=f"pi05_cotrain10_{exp_tag}",
++            model=pi0_config.Pi0Config(pi05=True, num_goal_images=n_goals),
++            data=LeRobotAlohaDataConfig(
++                repo_id="RoboDojo-cotrain10-arx_x5-joint",
++                num_goal_images=n_goals,
++                assets=AssetsConfig(
++                    assets_dir="/data/yxl/datasets/lerobot_cache/pi05_norm_stats",
++                    asset_id="cotrain10_joint",
++                ),
++                repack_transforms=_transforms.Group(
++                    inputs=[
++                        *(
++                            [
++                                stage1_goal_transforms.InjectStage1GoalImages(
++                                    goal_mode=g_mode,
++                                    chunk_horizon=50,
++                                    bank_path="/data/yxl/datasets/lerobot_cache/cotrain10_head.index.pkl",
++                                )
++                            ]
++                            if g_mode != "none"
++                            else []
++                        ),
++                        _transforms.RepackTransform(
++                            {
++                                "images": {
++                                    "cam_high": "observation.images.cam_high",
++                                    "cam_left_wrist": "observation.images.cam_left_wrist",
++                                    "cam_right_wrist": "observation.images.cam_right_wrist",
++                                    **({"cam_goal": "observation.images.cam_goal"} if n_goals >= 1 else {}),
++                                    **({"cam_goal_sub": "observation.images.cam_goal_sub"} if n_goals >= 2 else {}),
++                                },
++                                "state": "observation.state",
++                                "actions": "action",
++                                "prompt": "prompt",
++                            }
++                        ),
++                    ]
++                ),
++                base_config=DataConfig(
++                    prompt_from_task=True,
++                ),
++            ),
++            weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
++            seed=0,
++            batch_size=16,
++            num_workers=6,
++            fsdp_devices=2,
++            num_train_steps=6000,
++            log_interval=100,
++            save_interval=3000,
++            keep_period=6000,
++            wandb_enabled=False,
++            lr_schedule=_optimizer.CosineDecaySchedule(
++                warmup_steps=300,
++                peak_lr=3.5e-5,
++                decay_steps=6000,
++                decay_lr=3.5e-6,
++            ),
++        )
++        for exp_tag, g_mode, n_goals in [
++            ("exp01_none", "none", 0),
++            ("exp11_half", "fixed_half", 1),
++            ("exp12_chunk", "fixed_chunk", 1),
++            ("exp13_kf", "kinematic_kf", 1),
++            ("exp14_subtask", "semantic_subtask", 1),
++            ("exp15_dual", "dual_scale", 2),
++        ]
++    ],
+ ]
+ 
+ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
+diff --git a/policy/Pi_05/openpi/src/openpi/training/data_loader.py b/policy/Pi_05/openpi/src/openpi/training/data_loader.py
+index bf67dd1..bbad5d8 100644
+--- a/policy/Pi_05/openpi/src/openpi/training/data_loader.py
++++ b/policy/Pi_05/openpi/src/openpi/training/data_loader.py
+@@ -133,6 +133,45 @@ class FakeDataset(Dataset):
+         return self._num_samples
+ 
+ 
++class _FastActionLeRobotDataset(lerobot_dataset.LeRobotDataset):
++    """Avoids decoding 50x3 PNGs in lerobot 0.4.x _query_hf_dataset by caching float sequence columns."""
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self._cached_seq_cols: dict[str, torch.Tensor] | None = None
++
++    def _ensure_seq_cols(self, keys: Sequence[str]) -> None:
++        if self._cached_seq_cols is not None:
++            return
++        import pyarrow as pa
++        import pyarrow.parquet as pq
++
++        pfiles = sorted((self.root / "data").glob("chunk-*/*.parquet"))
++        if not pfiles:
++            self._cached_seq_cols = {}
++            return
++        cols = [k for k in keys if k not in self.meta.video_keys]
++        tab = pa.concat_tables([pq.read_table(f, columns=cols) for f in pfiles])
++        self._cached_seq_cols = {
++            c: torch.from_numpy(np.stack(tab[c].to_numpy(zero_copy_only=False)).astype(np.float32)) for c in cols
++        }
++
++    def _query_hf_dataset(self, query_indices: dict[str, list[int]]) -> dict:
++        self._ensure_seq_cols(list(query_indices.keys()))
++        if not self._cached_seq_cols:
++            return super()._query_hf_dataset(query_indices)
++        result: dict = {}
++        for key, q_idx in query_indices.items():
++            if key in self.meta.video_keys:
++                continue
++            rel = q_idx if self._absolute_to_relative_idx is None else [self._absolute_to_relative_idx[i] for i in q_idx]
++            if key in self._cached_seq_cols:
++                result[key] = self._cached_seq_cols[key][rel]
++            else:
++                result.update(super()._query_hf_dataset({key: q_idx}))
++        return result
++
++
+ def create_torch_dataset(
+     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
+ ) -> Dataset:
+@@ -144,7 +183,7 @@ def create_torch_dataset(
+         return FakeDataset(model_config, num_samples=1024)
+ 
+     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+-    dataset = lerobot_dataset.LeRobotDataset(
++    dataset = _FastActionLeRobotDataset(
+         data_config.repo_id,
+         delta_timestamps={
+             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+diff --git a/policy/Pi_05/openpi/src/openpi/policies/stage1_goal_transforms.py b/policy/Pi_05/openpi/src/openpi/policies/stage1_goal_transforms.py
+new file mode 100644
+index 0000000..bbd2263
+--- /dev/null
++++ b/policy/Pi_05/openpi/src/openpi/policies/stage1_goal_transforms.py
+@@ -0,0 +1,99 @@
++"""Stage 1 Goal Image DataTransformFn for OpenPI (Pi_05) with Zero-Copy Mmap Support."""
++
++from __future__ import annotations
++
++import dataclasses
++import mmap
++from pathlib import Path
++import pickle
++import sys
++from typing import Any
++
++import cv2
++import numpy as np
++
++from openpi import transforms
++
++_GOAL_EXP_DIR = "/data/yxl/repos/goal_exp"
++if _GOAL_EXP_DIR not in sys.path:
++    sys.path.insert(0, _GOAL_EXP_DIR)
++
++from stage1_goals import GoalMode, resolve_goal_indices
++
++_BANK_CACHE: dict[str, Any] = {}
++
++
++def _get_bank(bank_path: str) -> Any:
++    if bank_path not in _BANK_CACHE:
++        if bank_path.endswith(".index.pkl"):
++            bin_path = bank_path[: -len(".index.pkl")] + ".jpegs.bin"
++            with open(bank_path, "rb") as fp:
++                idx_list = pickle.load(fp)
++            raw_fp = open(bin_path, "rb")
++            mm = mmap.mmap(raw_fp.fileno(), 0, access=mmap.ACCESS_READ)
++            _BANK_CACHE[bank_path] = ("mmap", idx_list, mm, raw_fp)
++        else:
++            with open(bank_path, "rb") as fp:
++                _BANK_CACHE[bank_path] = ("pkl", pickle.load(fp))
++    return _BANK_CACHE[bank_path]
++
++
++def _decode_to_chw_float(raw_jpeg: bytes | memoryview) -> np.ndarray:
++    bgr = cv2.imdecode(np.frombuffer(raw_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
++    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
++    return np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
++
++
++@dataclasses.dataclass(frozen=True)
++class InjectStage1GoalImages(transforms.DataTransformFn):
++    """Injects cam_goal (and cam_goal_sub for dual_scale) into LeRobot sample before RepackTransform."""
++
++    goal_mode: GoalMode = "none"
++    chunk_horizon: int = 50
++    advance_delta: int = 5
++    bank_path: str = "/data/yxl/datasets/RoboDojo/data/RoboDojo/swap_blocks/arx_x5/head_jpegs_50ep.pkl"
++
++    def __call__(self, data: dict) -> dict:
++        if self.goal_mode == "none":
++            return data
++        if "episode_index" not in data or "frame_index" not in data:
++            return data
++
++        ep_idx = int(np.asarray(data["episode_index"]).item())
++        frame_idx = int(np.asarray(data["frame_index"]).item())
++        entry = _get_bank(self.bank_path)
++
++        if entry[0] == "mmap":
++            _, idx_list, mm, _ = entry
++            ep = idx_list[ep_idx]
++            goal_idxs = resolve_goal_indices(
++                frame_idx,
++                ep["schedule"],
++                self.goal_mode,
++                chunk_horizon=self.chunk_horizon,
++                advance_delta=self.advance_delta,
++            )
++            out = dict(data)
++            if len(goal_idxs) >= 1:
++                off0, ln0 = ep["offsets"][goal_idxs[0]]
++                out["observation.images.cam_goal"] = _decode_to_chw_float(mm[int(off0) : int(off0 + ln0)])
++            if len(goal_idxs) >= 2:
++                off1, ln1 = ep["offsets"][goal_idxs[1]]
++                out["observation.images.cam_goal_sub"] = _decode_to_chw_float(mm[int(off1) : int(off1 + ln1)])
++            return out
++
++        _, bank = entry
++        ep = bank[ep_idx]
++        goal_idxs = resolve_goal_indices(
++            frame_idx,
++            ep["schedule"],
++            self.goal_mode,
++            chunk_horizon=self.chunk_horizon,
++            advance_delta=self.advance_delta,
++        )
++        out = dict(data)
++        if len(goal_idxs) >= 1:
++            out["observation.images.cam_goal"] = _decode_to_chw_float(ep["head_jpegs"][goal_idxs[0]])
++        if len(goal_idxs) >= 2:
++            out["observation.images.cam_goal_sub"] = _decode_to_chw_float(ep["head_jpegs"][goal_idxs[1]])
++        return out
