@@ -25,10 +25,12 @@ Goal4Manip/
 │   ├── run_stage1_train.py                       # Stage 1 multi-GPU training launcher (12 models)
 │   ├── run_stage1_eval.py                        # Stage 1 closed-loop physics simulator eval scheduler
 │   ├── run_phase2_pipeline.py                    # Phase 2 10-task training + 2,400-episode closed-loop scheduler
+│   ├── run_phase2_20k_cluster.py                 # Dual-node (pku04 + a800) 20k full-convergence train & eval orchestrator
 │   ├── run_openwam_official5ep_cont.py           # 8xA800 official 5-Epoch warm-start continuation orchestrator
 │   ├── analyze_swap_blocks_rollouts.py           # Fine-grained 12-stage FSM & block-transfer funnel analyzer
 │   ├── analyze_stage1_complete.py                # Stage 1 metrics & loss-alignment aggregator
-│   └── analyze_phase2_10tasks.py                 # Phase 2 10-task x 12-model quantitative aggregator
+│   ├── analyze_phase2_10tasks.py                 # Phase 2 10-task x 12-model quantitative aggregator (short-step)
+│   └── analyze_phase2_20k.py                     # Phase 2 20k full-convergence metrics, heatmap & loss curve analyzer
 ├── xpolicylab/                                   # Modified & added Goal-Conditioned VLA / WAM policy modules
 │   └── policy/
 │       ├── Pi_05/                                # Goal-conditioned OpenPI (Pi_0.5, Joint-Space, H=50)
@@ -95,5 +97,7 @@ git apply /path/to/Goal4Manip/patches/xpolicylab_pi05_openwam_goal_conditioning.
   * Closed-loop Eval: `python goal_exp/run_stage1_eval.py`
 * **Phase 2 (`cotrain10`, 10 tasks, 12 models × 200 closed-loop rollouts)**:
   * Dataset & Oracle Bank Preparation: `python goal_exp/build_phase2_10tasks_datasets.py`
-  * Joint Training & 2,400-Episode Eval: `python goal_exp/run_phase2_pipeline.py`
+  * Joint Training & 2,400-Episode Eval (Short-Step): `python goal_exp/run_phase2_pipeline.py`
+  * Dual-Node 20,000-Step Full-Convergence Training & 2,400-Episode Eval: `python goal_exp/run_phase2_20k_cluster.py --node pku04`
+  * 20k Metrics & Per-Model Loss Curve Analysis: `python goal_exp/analyze_phase2_20k.py`
   * Official 5-Epoch (`Global Batch=128`, `12,680` steps) OpenWAM Scaling Continuation: `python goal_exp/run_openwam_official5ep_cont.py`
