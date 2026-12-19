@@ -904,6 +904,148 @@ _CONFIGS = [
             ("exp15_dual", "dual_scale", 2),
         ]
     ],
+    *[
+        TrainConfig(
+            name=f"pi05_cotrain10_20k_{exp_tag}",
+            model=pi0_config.Pi0Config(pi05=True, num_goal_images=n_goals),
+            data=LeRobotAlohaDataConfig(
+                repo_id="RoboDojo-cotrain10-arx_x5-joint",
+                num_goal_images=n_goals,
+                assets=AssetsConfig(
+                    assets_dir="/data/yxl/datasets/lerobot_cache/pi05_norm_stats",
+                    asset_id="cotrain10_joint",
+                ),
+                repack_transforms=_transforms.Group(
+                    inputs=[
+                        *(
+                            [
+                                stage1_goal_transforms.InjectStage1GoalImages(
+                                    goal_mode=g_mode,
+                                    chunk_horizon=50,
+                                    bank_path="/data/yxl/datasets/lerobot_cache/cotrain10_head.index.pkl",
+                                )
+                            ]
+                            if g_mode != "none"
+                            else []
+                        ),
+                        _transforms.RepackTransform(
+                            {
+                                "images": {
+                                    "cam_high": "observation.images.cam_high",
+                                    "cam_left_wrist": "observation.images.cam_left_wrist",
+                                    "cam_right_wrist": "observation.images.cam_right_wrist",
+                                    **({"cam_goal": "observation.images.cam_goal"} if n_goals >= 1 else {}),
+                                    **({"cam_goal_sub": "observation.images.cam_goal_sub"} if n_goals >= 2 else {}),
+                                },
+                                "state": "observation.state",
+                                "actions": "action",
+                                "prompt": "prompt",
+                            }
+                        ),
+                    ]
+                ),
+                base_config=DataConfig(
+                    prompt_from_task=True,
+                ),
+            ),
+            weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+            seed=0,
+            batch_size=32,
+            num_workers=6,
+            fsdp_devices=2,
+            num_train_steps=20000,
+            log_interval=100,
+            save_interval=5000,
+            keep_period=10000,
+            wandb_enabled=False,
+            lr_schedule=_optimizer.CosineDecaySchedule(
+                warmup_steps=1000,
+                peak_lr=3.5e-5,
+                decay_steps=20000,
+                decay_lr=3.5e-6,
+            ),
+        )
+        for exp_tag, g_mode, n_goals in [
+            ("exp01_none", "none", 0),
+            ("exp11_half", "fixed_half", 1),
+            ("exp12_chunk", "fixed_chunk", 1),
+            ("exp13_kf", "kinematic_kf", 1),
+            ("exp14_subtask", "semantic_subtask", 1),
+            ("exp15_dual", "dual_scale", 2),
+        ]
+    ],
+    *[
+        TrainConfig(
+            name=f"pi05_cotrain10_40k_{exp_tag}",
+            model=pi0_config.Pi0Config(pi05=True, num_goal_images=n_goals),
+            data=LeRobotAlohaDataConfig(
+                repo_id="RoboDojo-cotrain10-arx_x5-joint",
+                num_goal_images=n_goals,
+                assets=AssetsConfig(
+                    assets_dir="/data/yxl/datasets/lerobot_cache/pi05_norm_stats",
+                    asset_id="cotrain10_joint",
+                ),
+                repack_transforms=_transforms.Group(
+                    inputs=[
+                        *(
+                            [
+                                stage1_goal_transforms.InjectStage1GoalImages(
+                                    goal_mode=g_mode,
+                                    chunk_horizon=50,
+                                    bank_path="/data/yxl/datasets/lerobot_cache/cotrain10_head.index.pkl",
+                                )
+                            ]
+                            if g_mode != "none"
+                            else []
+                        ),
+                        _transforms.RepackTransform(
+                            {
+                                "images": {
+                                    "cam_high": "observation.images.cam_high",
+                                    "cam_left_wrist": "observation.images.cam_left_wrist",
+                                    "cam_right_wrist": "observation.images.cam_right_wrist",
+                                    **({"cam_goal": "observation.images.cam_goal"} if n_goals >= 1 else {}),
+                                    **({"cam_goal_sub": "observation.images.cam_goal_sub"} if n_goals >= 2 else {}),
+                                },
+                                "state": "observation.state",
+                                "actions": "action",
+                                "prompt": "prompt",
+                            }
+                        ),
+                    ]
+                ),
+                base_config=DataConfig(
+                    prompt_from_task=True,
+                ),
+            ),
+            weight_loader=weight_loaders.CheckpointWeightLoader(
+                f"/data/yxl/checkpoints/stage1/Pi_05/RoboDojo-cotrain10_20k_{exp_tag}-arx_x5-joint-0/19999/params"
+            ),
+            seed=40,
+            batch_size=32,
+            num_workers=6,
+            fsdp_devices=2,
+            num_train_steps=20000,
+            log_interval=100,
+            save_interval=5000,
+            keep_period=20000,
+            wandb_enabled=False,
+            lr_schedule=_optimizer.CosineDecaySchedule(
+                warmup_steps=400,
+                peak_lr=1.5e-5,
+                decay_steps=20000,
+                decay_lr=1.5e-6,
+            ),
+        )
+        for exp_tag, g_mode, n_goals in [
+            ("exp01_none", "none", 0),
+            ("exp11_half", "fixed_half", 1),
+            ("exp12_chunk", "fixed_chunk", 1),
+            ("exp13_kf", "kinematic_kf", 1),
+            ("exp14_subtask", "semantic_subtask", 1),
+            ("exp15_dual", "dual_scale", 2),
+        ]
+    ],
 ]
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):

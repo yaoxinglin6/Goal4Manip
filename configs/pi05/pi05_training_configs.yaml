@@ -102,3 +102,52 @@ phase2_multitask_cotrain10:
     - pi05_cotrain10_exp13_kf
     - pi05_cotrain10_exp14_subtask
     - pi05_cotrain10_exp15_dual
+
+phase2_multitask_cotrain10_20k:
+  dataset_repo_id: RoboDojo-cotrain10-arx_x5-joint
+  num_tasks: 10
+  seed: 0
+  fsdp_devices: 2
+  batch_size: 32
+  num_workers: 6
+  num_train_steps: 20000
+  save_interval: 5000
+  keep_period: 10000
+  lr_schedule:
+    type: CosineDecaySchedule
+    warmup_steps: 1000
+    peak_lr: 3.5e-5
+    decay_steps: 20000
+    decay_lr: 3.5e-6
+  configs:
+    - pi05_cotrain10_20k_exp01_none
+    - pi05_cotrain10_20k_exp11_half
+    - pi05_cotrain10_20k_exp12_chunk
+    - pi05_cotrain10_20k_exp13_kf
+    - pi05_cotrain10_20k_exp14_subtask
+    - pi05_cotrain10_20k_exp15_dual
+
+phase2_multitask_cotrain10_40k_warmstart:
+  dataset_repo_id: RoboDojo-cotrain10-arx_x5-joint
+  num_tasks: 10
+  warmstart_from: "RoboDojo-cotrain10_20k_<exp_tag>-arx_x5-joint-0/19999/params"
+  seed: 40
+  fsdp_devices: 2
+  batch_size: 32
+  num_workers: 6
+  num_train_steps: 20000   # +20k warm-start continuation (40,000 cumulative steps)
+  save_interval: 5000
+  keep_period: 20000
+  lr_schedule:
+    type: CosineDecaySchedule
+    warmup_steps: 400
+    peak_lr: 1.5e-5
+    decay_steps: 20000
+    decay_lr: 1.5e-6
+  configs:
+    - pi05_cotrain10_40k_exp01_none
+    - pi05_cotrain10_40k_exp11_half
+    - pi05_cotrain10_40k_exp12_chunk
+    - pi05_cotrain10_40k_exp13_kf
+    - pi05_cotrain10_40k_exp14_subtask
+    - pi05_cotrain10_40k_exp15_dual

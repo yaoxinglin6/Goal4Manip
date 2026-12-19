@@ -13,10 +13,12 @@ Goal4Manip/
 ├── configs/                                      # Resolved training & experiment configurations
 │   ├── experiment_training_matrix.yaml           # Master spec across Stage 1, Phase 2 & 5-Epoch scaling
 │   ├── pi05/
-│   │   └── pi05_training_configs.yaml            # All 12 Pi_0.5 (Stage 1 + Phase 2 10-task) recipes
+│   │   └── pi05_training_configs.yaml            # All 24 Pi_0.5 (Stage 1 + Phase 2 6k/20k/40k) recipes
 │   └── openwam/
 │       ├── stage1_swap_blocks/                   # 6 saved Hydra configs for single-task Stage 1
 │       ├── phase2_cotrain10_150steps/            # 6 saved Hydra configs for 10-task initial run
+│       ├── phase2_cotrain10_20k/                 # 6 saved Hydra configs for 20k full-convergence run
+│       ├── phase2_cotrain10_40k/                 # 6 saved Hydra configs for 20k->40k warm-start continuation
 │       └── phase2_cotrain10_official_5ep/        # Official 5-Epoch (Global Batch=128, 12,680 steps) Hydra config
 ├── goal_exp/                                     # End-to-end data processing, training & eval orchestrators
 │   ├── stage1_goals.py                           # Unified 6-horizon Goal frame & kinematic/subtask extractor
@@ -26,6 +28,7 @@ Goal4Manip/
 │   ├── run_stage1_eval.py                        # Stage 1 closed-loop physics simulator eval scheduler
 │   ├── run_phase2_pipeline.py                    # Phase 2 10-task training + 2,400-episode closed-loop scheduler
 │   ├── run_phase2_20k_cluster.py                 # Dual-node (pku04 + a800) 20k full-convergence train & eval orchestrator
+│   ├── run_phase2_40k_cluster.py                 # Dual-node 20k->40k warm-start continuation orchestrator (with --drain)
 │   ├── run_openwam_official5ep_cont.py           # 8xA800 official 5-Epoch warm-start continuation orchestrator
 │   ├── analyze_swap_blocks_rollouts.py           # Fine-grained 12-stage FSM & block-transfer funnel analyzer
 │   ├── analyze_stage1_complete.py                # Stage 1 metrics & loss-alignment aggregator
@@ -99,5 +102,6 @@ git apply /path/to/Goal4Manip/patches/xpolicylab_pi05_openwam_goal_conditioning.
   * Dataset & Oracle Bank Preparation: `python goal_exp/build_phase2_10tasks_datasets.py`
   * Joint Training & 2,400-Episode Eval (Short-Step): `python goal_exp/run_phase2_pipeline.py`
   * Dual-Node 20,000-Step Full-Convergence Training & 2,400-Episode Eval: `python goal_exp/run_phase2_20k_cluster.py --node pku04`
+  * Dual-Node 40,000-Step Warm-Start Continuation (`20k -> 40k`, supports `--drain`): `python goal_exp/run_phase2_40k_cluster.py --node pku04`
   * 20k Metrics & Per-Model Loss Curve Analysis: `python goal_exp/analyze_phase2_20k.py`
   * Official 5-Epoch (`Global Batch=128`, `12,680` steps) OpenWAM Scaling Continuation: `python goal_exp/run_openwam_official5ep_cont.py`

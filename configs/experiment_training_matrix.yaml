@@ -46,6 +46,8 @@ paradigms:
     goal_injection_mechanism: "Clean 3D-VAE future latent prefix frames (t_noise = 0, loss_mask = 0) injected before noisy future video latents"
     stage1_configs_dir: "configs/openwam/stage1_swap_blocks/"
     phase2_initial_configs_dir: "configs/openwam/phase2_cotrain10_150steps/"
+    phase2_20k_configs_dir: "configs/openwam/phase2_cotrain10_20k/"
+    phase2_40k_configs_dir: "configs/openwam/phase2_cotrain10_40k/"
     phase2_official_5ep_configs_dir: "configs/openwam/phase2_cotrain10_official_5ep/"
 
 training_stages:
@@ -98,3 +100,53 @@ training_stages:
     warmup_ratio: 0.05
     lr_min_ratio: 0.01
     weight_decay: 0.01
+
+  phase2_cotrain10_20k:
+    tasks: 10
+    total_sliding_windows: 324569
+    closed_loop_eval_episodes_per_model: 200   # 10 tasks x 20 unseen layouts = 2,400 total
+    total_models: 12
+    orchestrator: "goal_exp/run_phase2_20k_cluster.py"
+    pi05_recipe:
+      gpus: 2
+      fsdp_devices: 2
+      batch_size: 32
+      optimizer_steps: 20000
+      seed: 0
+      lr_schedule: "cosine (warmup=1000, 3.5e-5 -> 3.5e-6)"
+      eval_replan_steps: 20
+    openwam_recipe:
+      gpus: 4
+      per_gpu_batch_size: 8
+      gradient_accumulation_steps: 1
+      global_batch_size: 32
+      optimizer_steps: 20000
+      seed: 0
+      lr_schedule: "cosine (warmup_ratio=0.05, 7.5e-5 -> 3.75e-6)"
+      eval_replan_steps: 16
+
+  phase2_cotrain10_40k_warmstart:
+    tasks: 10
+    total_sliding_windows: 324569
+    warmstart_from: "Phase 2 20k checkpoint (19999/params for Pi_0.5; checkpoint_step_20000.safetensors for OpenWAM)"
+    closed_loop_eval_episodes_per_model: 200   # 10 tasks x 20 unseen layouts = 2,400 total
+    total_models: 12
+    orchestrator: "goal_exp/run_phase2_40k_cluster.py"
+    pi05_recipe:
+      gpus: 2
+      fsdp_devices: 2
+      batch_size: 32
+      additional_optimizer_steps: 20000        # cumulative 40,000 steps
+      seed: 40
+      lr_schedule: "cosine (warmup=400, 1.5e-5 -> 1.5e-6)"
+      eval_replan_steps: 20
+    openwam_recipe:
+      gpus: 4
+      per_gpu_batch_size: 8
+      gradient_accumulation_steps: 1
+      global_batch_size: 32
+      additional_optimizer_steps: 20000        # cumulative 40,000 steps
+      seed: 40
+      lr_schedule: "cosine (warmup_ratio=0.02, 3.5e-5 -> 1.75e-6)"
+      keep_last_k_ckpts: 1
+      eval_replan_steps: 16

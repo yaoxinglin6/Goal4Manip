@@ -1077,7 +1077,7 @@ index 94d7064..8c2a6ce 100644
              if source in in_images:
                  images[dest] = in_images[source]
 diff --git a/policy/Pi_05/openpi/src/openpi/training/config.py b/policy/Pi_05/openpi/src/openpi/training/config.py
-index c6babbc..c2442bb 100644
+index c6babbc..14d871c 100644
 --- a/policy/Pi_05/openpi/src/openpi/training/config.py
 +++ b/policy/Pi_05/openpi/src/openpi/training/config.py
 @@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
@@ -1105,7 +1105,7 @@ index c6babbc..c2442bb 100644
              outputs=[aloha_policy.AlohaOutputs(adapt_to_pi=self.adapt_to_pi)],
          )
          if self.use_delta_joint_actions:
-@@ -768,6 +770,140 @@ _CONFIGS = [
+@@ -768,6 +770,282 @@ _CONFIGS = [
              decay_lr=5e-6,
          ),
      ),
@@ -1243,6 +1243,148 @@ index c6babbc..c2442bb 100644
 +            ("exp15_dual", "dual_scale", 2),
 +        ]
 +    ],
++    *[
++        TrainConfig(
++            name=f"pi05_cotrain10_20k_{exp_tag}",
++            model=pi0_config.Pi0Config(pi05=True, num_goal_images=n_goals),
++            data=LeRobotAlohaDataConfig(
++                repo_id="RoboDojo-cotrain10-arx_x5-joint",
++                num_goal_images=n_goals,
++                assets=AssetsConfig(
++                    assets_dir="/data/yxl/datasets/lerobot_cache/pi05_norm_stats",
++                    asset_id="cotrain10_joint",
++                ),
++                repack_transforms=_transforms.Group(
++                    inputs=[
++                        *(
++                            [
++                                stage1_goal_transforms.InjectStage1GoalImages(
++                                    goal_mode=g_mode,
++                                    chunk_horizon=50,
++                                    bank_path="/data/yxl/datasets/lerobot_cache/cotrain10_head.index.pkl",
++                                )
++                            ]
++                            if g_mode != "none"
++                            else []
++                        ),
++                        _transforms.RepackTransform(
++                            {
++                                "images": {
++                                    "cam_high": "observation.images.cam_high",
++                                    "cam_left_wrist": "observation.images.cam_left_wrist",
++                                    "cam_right_wrist": "observation.images.cam_right_wrist",
++                                    **({"cam_goal": "observation.images.cam_goal"} if n_goals >= 1 else {}),
++                                    **({"cam_goal_sub": "observation.images.cam_goal_sub"} if n_goals >= 2 else {}),
++                                },
++                                "state": "observation.state",
++                                "actions": "action",
++                                "prompt": "prompt",
++                            }
++                        ),
++                    ]
++                ),
++                base_config=DataConfig(
++                    prompt_from_task=True,
++                ),
++            ),
++            weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
++            seed=0,
++            batch_size=32,
++            num_workers=6,
++            fsdp_devices=2,
++            num_train_steps=20000,
++            log_interval=100,
++            save_interval=5000,
++            keep_period=10000,
++            wandb_enabled=False,
++            lr_schedule=_optimizer.CosineDecaySchedule(
++                warmup_steps=1000,
++                peak_lr=3.5e-5,
++                decay_steps=20000,
++                decay_lr=3.5e-6,
++            ),
++        )
++        for exp_tag, g_mode, n_goals in [
++            ("exp01_none", "none", 0),
++            ("exp11_half", "fixed_half", 1),
++            ("exp12_chunk", "fixed_chunk", 1),
++            ("exp13_kf", "kinematic_kf", 1),
++            ("exp14_subtask", "semantic_subtask", 1),
++            ("exp15_dual", "dual_scale", 2),
++        ]
++    ],
++    *[
++        TrainConfig(
++            name=f"pi05_cotrain10_40k_{exp_tag}",
++            model=pi0_config.Pi0Config(pi05=True, num_goal_images=n_goals),
++            data=LeRobotAlohaDataConfig(
++                repo_id="RoboDojo-cotrain10-arx_x5-joint",
++                num_goal_images=n_goals,
++                assets=AssetsConfig(
++                    assets_dir="/data/yxl/datasets/lerobot_cache/pi05_norm_stats",
++                    asset_id="cotrain10_joint",
++                ),
++                repack_transforms=_transforms.Group(
++                    inputs=[
++                        *(
++                            [
++                                stage1_goal_transforms.InjectStage1GoalImages(
++                                    goal_mode=g_mode,
++                                    chunk_horizon=50,
++                                    bank_path="/data/yxl/datasets/lerobot_cache/cotrain10_head.index.pkl",
++                                )
++                            ]
++                            if g_mode != "none"
++                            else []
++                        ),
++                        _transforms.RepackTransform(
++                            {
++                                "images": {
++                                    "cam_high": "observation.images.cam_high",
++                                    "cam_left_wrist": "observation.images.cam_left_wrist",
++                                    "cam_right_wrist": "observation.images.cam_right_wrist",
++                                    **({"cam_goal": "observation.images.cam_goal"} if n_goals >= 1 else {}),
++                                    **({"cam_goal_sub": "observation.images.cam_goal_sub"} if n_goals >= 2 else {}),
++                                },
++                                "state": "observation.state",
++                                "actions": "action",
++                                "prompt": "prompt",
++                            }
++                        ),
++                    ]
++                ),
++                base_config=DataConfig(
++                    prompt_from_task=True,
++                ),
++            ),
++            weight_loader=weight_loaders.CheckpointWeightLoader(
++                f"/data/yxl/checkpoints/stage1/Pi_05/RoboDojo-cotrain10_20k_{exp_tag}-arx_x5-joint-0/19999/params"
++            ),
++            seed=40,
++            batch_size=32,
++            num_workers=6,
++            fsdp_devices=2,
++            num_train_steps=20000,
++            log_interval=100,
++            save_interval=5000,
++            keep_period=20000,
++            wandb_enabled=False,
++            lr_schedule=_optimizer.CosineDecaySchedule(
++                warmup_steps=400,
++                peak_lr=1.5e-5,
++                decay_steps=20000,
++                decay_lr=1.5e-6,
++            ),
++        )
++        for exp_tag, g_mode, n_goals in [
++            ("exp01_none", "none", 0),
++            ("exp11_half", "fixed_half", 1),
++            ("exp12_chunk", "fixed_chunk", 1),
++            ("exp13_kf", "kinematic_kf", 1),
++            ("exp14_subtask", "semantic_subtask", 1),
++            ("exp15_dual", "dual_scale", 2),
++        ]
++    ],
  ]
  
  if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
@@ -1305,108 +1447,3 @@ index bf67dd1..bbad5d8 100644
          data_config.repo_id,
          delta_timestamps={
              key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
-diff --git a/policy/Pi_05/openpi/src/openpi/policies/stage1_goal_transforms.py b/policy/Pi_05/openpi/src/openpi/policies/stage1_goal_transforms.py
-new file mode 100644
-index 0000000..bbd2263
---- /dev/null
-+++ b/policy/Pi_05/openpi/src/openpi/policies/stage1_goal_transforms.py
-@@ -0,0 +1,99 @@
-+"""Stage 1 Goal Image DataTransformFn for OpenPI (Pi_05) with Zero-Copy Mmap Support."""
-+
-+from __future__ import annotations
-+
-+import dataclasses
-+import mmap
-+from pathlib import Path
-+import pickle
-+import sys
-+from typing import Any
-+
-+import cv2
-+import numpy as np
-+
-+from openpi import transforms
-+
-+_GOAL_EXP_DIR = "/data/yxl/repos/goal_exp"
-+if _GOAL_EXP_DIR not in sys.path:
-+    sys.path.insert(0, _GOAL_EXP_DIR)
-+
-+from stage1_goals import GoalMode, resolve_goal_indices
-+
-+_BANK_CACHE: dict[str, Any] = {}
-+
-+
-+def _get_bank(bank_path: str) -> Any:
-+    if bank_path not in _BANK_CACHE:
-+        if bank_path.endswith(".index.pkl"):
-+            bin_path = bank_path[: -len(".index.pkl")] + ".jpegs.bin"
-+            with open(bank_path, "rb") as fp:
-+                idx_list = pickle.load(fp)
-+            raw_fp = open(bin_path, "rb")
-+            mm = mmap.mmap(raw_fp.fileno(), 0, access=mmap.ACCESS_READ)
-+            _BANK_CACHE[bank_path] = ("mmap", idx_list, mm, raw_fp)
-+        else:
-+            with open(bank_path, "rb") as fp:
-+                _BANK_CACHE[bank_path] = ("pkl", pickle.load(fp))
-+    return _BANK_CACHE[bank_path]
-+
-+
-+def _decode_to_chw_float(raw_jpeg: bytes | memoryview) -> np.ndarray:
-+    bgr = cv2.imdecode(np.frombuffer(raw_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-+    return np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
-+
-+
-+@dataclasses.dataclass(frozen=True)
-+class InjectStage1GoalImages(transforms.DataTransformFn):
-+    """Injects cam_goal (and cam_goal_sub for dual_scale) into LeRobot sample before RepackTransform."""
-+
-+    goal_mode: GoalMode = "none"
-+    chunk_horizon: int = 50
-+    advance_delta: int = 5
-+    bank_path: str = "/data/yxl/datasets/RoboDojo/data/RoboDojo/swap_blocks/arx_x5/head_jpegs_50ep.pkl"
-+
-+    def __call__(self, data: dict) -> dict:
-+        if self.goal_mode == "none":
-+            return data
-+        if "episode_index" not in data or "frame_index" not in data:
-+            return data
-+
-+        ep_idx = int(np.asarray(data["episode_index"]).item())
-+        frame_idx = int(np.asarray(data["frame_index"]).item())
-+        entry = _get_bank(self.bank_path)
-+
-+        if entry[0] == "mmap":
-+            _, idx_list, mm, _ = entry
-+            ep = idx_list[ep_idx]
-+            goal_idxs = resolve_goal_indices(
-+                frame_idx,
-+                ep["schedule"],
-+                self.goal_mode,
-+                chunk_horizon=self.chunk_horizon,
-+                advance_delta=self.advance_delta,
-+            )
-+            out = dict(data)
-+            if len(goal_idxs) >= 1:
-+                off0, ln0 = ep["offsets"][goal_idxs[0]]
-+                out["observation.images.cam_goal"] = _decode_to_chw_float(mm[int(off0) : int(off0 + ln0)])
-+            if len(goal_idxs) >= 2:
-+                off1, ln1 = ep["offsets"][goal_idxs[1]]
-+                out["observation.images.cam_goal_sub"] = _decode_to_chw_float(mm[int(off1) : int(off1 + ln1)])
-+            return out
-+
-+        _, bank = entry
-+        ep = bank[ep_idx]
-+        goal_idxs = resolve_goal_indices(
-+            frame_idx,
-+            ep["schedule"],
-+            self.goal_mode,
-+            chunk_horizon=self.chunk_horizon,
-+            advance_delta=self.advance_delta,
-+        )
-+        out = dict(data)
-+        if len(goal_idxs) >= 1:
-+            out["observation.images.cam_goal"] = _decode_to_chw_float(ep["head_jpegs"][goal_idxs[0]])
-+        if len(goal_idxs) >= 2:
-+            out["observation.images.cam_goal_sub"] = _decode_to_chw_float(ep["head_jpegs"][goal_idxs[1]])
-+        return out
