@@ -11,6 +11,21 @@ index 8632b70..7ace935 100644
  
  from_scratch: false   # true = re-init the DiT from scratch (VAE/text encoder still load + freeze)
  shift_video: 5.0      # flow-matching α-shift for the video scheduler (train + deploy single source of truth)
+diff --git a/policy/OpenWAM/OpenWAM/configs/train.yaml b/policy/OpenWAM/OpenWAM/configs/train.yaml
+index c466625..0fa746e 100644
+--- a/policy/OpenWAM/OpenWAM/configs/train.yaml
++++ b/policy/OpenWAM/OpenWAM/configs/train.yaml
+@@ -52,7 +52,9 @@ training:
+   save_steps: 2000                # Save checkpoint every N steps (0 or null = disable saving)
+   save_full_states_for_resume: false  # Also save resumable full state (optimizer/scheduler/RNG) at each save;
+                                       # required for training.resume_ckpt_path, costs extra disk per checkpoint
+-  keep_last_k_ckpts: 1           # Rolling window: keep only the last K checkpoints
++  keep_final_resume_state: false      # Keep the latest accel_state_step_N/ after training finishes (for seamless future resume)
++  keep_last_k_ckpts: 1                # Rolling window: keep only the last K weight checkpoints
++  keep_last_k_resume_states: 1        # Rolling window: keep only the last K optimizer/resume state dirs
+ 
+   # --- Finetune / Resume (mutually exclusive; both point to a training output dir, latest step auto-selected) ---
+   finetune_ckpt_path: null   # non-null: warm-start from latest weights in this dir (step from 0, new output dir)
 diff --git a/policy/OpenWAM/OpenWAM/openwam/dataloader/robodojo.py b/policy/OpenWAM/OpenWAM/openwam/dataloader/robodojo.py
 index d3926da..f87f0cd 100644
 --- a/policy/OpenWAM/OpenWAM/openwam/dataloader/robodojo.py
@@ -250,6 +265,121 @@ index ede75fa..7c99761 100644
              "context": context,
              "seq_lens": seq_lens,
              "height": height,
+diff --git a/policy/OpenWAM/OpenWAM/openwam/train/openwam_trainer.py b/policy/OpenWAM/OpenWAM/openwam/train/openwam_trainer.py
+index 2f8b3a5..64f242d 100644
+--- a/policy/OpenWAM/OpenWAM/openwam/train/openwam_trainer.py
++++ b/policy/OpenWAM/OpenWAM/openwam/train/openwam_trainer.py
+@@ -230,6 +230,8 @@ class OpenWAMTrainer:
+                 save_steps = int(save_steps)
+         keep_last_k = int(getattr(t, "keep_last_k_ckpts", 3))
+         save_full_states_for_resume = bool(getattr(t, "save_full_states_for_resume", False))
++        keep_final_resume_state = bool(getattr(t, "keep_final_resume_state", False))
++        keep_last_k_states = int(getattr(t, "keep_last_k_resume_states", 1))
+ 
+         # Finetune warm-start weights were already loaded at architecture
+         # construction (__init__, self-contained ckpt-dir path). Step stays 0.
+@@ -364,15 +366,27 @@ class OpenWAMTrainer:
+                     if save_full_states_for_resume:
+                         save_full_state(self.accelerator, output_path, global_step, opt_step, epoch)
+                     if is_main:
+-                        manage_checkpoints(output_path, keep_last_k)
++                        manage_checkpoints(output_path, keep_last_k, keep_last_k_states=keep_last_k_states)
+ 
+                 if max_steps and global_step >= max_steps:
+                     pbar.close()
+-                    self.finish_training(output_path, global_step, save_steps, keep_last_k, is_main, wandb_run)
++                    self.finish_training(
++                        output_path, global_step, save_steps, keep_last_k, is_main, wandb_run,
++                        opt_step=opt_step, epoch=epoch,
++                        save_full_states_for_resume=save_full_states_for_resume,
++                        keep_final_resume_state=keep_final_resume_state,
++                        keep_last_k_states=keep_last_k_states,
++                    )
+                     return
+ 
+         pbar.close()
+-        self.finish_training(output_path, global_step, save_steps, keep_last_k, is_main, wandb_run)
++        self.finish_training(
++            output_path, global_step, save_steps, keep_last_k, is_main, wandb_run,
++            opt_step=opt_step, epoch=epoch,
++            save_full_states_for_resume=save_full_states_for_resume,
++            keep_final_resume_state=keep_final_resume_state,
++            keep_last_k_states=keep_last_k_states,
++        )
+ 
+     # (3) Called by train() first — AdamW over the per-module (action/video) LR param groups.
+     def build_optimizer(self) -> torch.optim.Optimizer:
+@@ -657,18 +671,31 @@ class OpenWAMTrainer:
+         keep_last_k: int,
+         is_main: bool,
+         wandb_run,
++        opt_step: int = 0,
++        epoch: int = 0,
++        save_full_states_for_resume: bool = False,
++        keep_final_resume_state: bool = False,
++        keep_last_k_states: int = 1,
+     ) -> None:
+-        """Unified teardown for every exit path: final weights, drop resume state, close wandb.
++        """Unified teardown for every exit path: final weights, optional final resume state, close wandb.
+ 
+-        Falsy ``save_steps`` = a profiling/no-write run, so no final artifact (matches the
+-        periodic-save gating). After the final weights land, ``finalize_keep_weights_only``
+-        removes every ``accel_state_step_*`` and retains the configured number of recent
+-        weight checkpoints (rank-0, post-barrier).
++        When ``save_full_states_for_resume`` and ``keep_final_resume_state`` are both True,
++        saves the final ``accel_state_step_{global_step}/`` (skipping if already written at
++        the final periodic save) and prunes older resume dirs via ``manage_checkpoints`` so
++        only the latest *keep_last_k_states* optimizer state(s) remain on disk for seamless
++        future continuation via ``training.resume_ckpt_path``.
+         """
+         if save_steps:
+             save_weights(self.accelerator, self.architecture, output_path, global_step, final=True)
++            if save_full_states_for_resume and keep_final_resume_state:
++                marker = os.path.join(output_path, f"accel_state_step_{global_step}", "trainer_state.json")
++                if not os.path.isfile(marker):
++                    save_full_state(self.accelerator, output_path, global_step, opt_step, epoch)
+         self.accelerator.wait_for_everyone()
+         if is_main:
+-            finalize_keep_weights_only(output_path, keep_last_k)
++            if save_full_states_for_resume and keep_final_resume_state:
++                manage_checkpoints(output_path, keep_last_k, keep_last_k_states=keep_last_k_states)
++            else:
++                finalize_keep_weights_only(output_path, keep_last_k)
+         if wandb_run is not None:
+             wandb_run.finish()
+diff --git a/policy/OpenWAM/OpenWAM/openwam/train/utils/checkpointing.py b/policy/OpenWAM/OpenWAM/openwam/train/utils/checkpointing.py
+index 4582783..03648bb 100644
+--- a/policy/OpenWAM/OpenWAM/openwam/train/utils/checkpointing.py
++++ b/policy/OpenWAM/OpenWAM/openwam/train/utils/checkpointing.py
+@@ -337,12 +337,11 @@ def compute_resume_position(global_step: int, batches_per_epoch: int, grad_accum
+ # --- Retention / finalize (prune) ---
+ 
+ 
+-def manage_checkpoints(output_dir: str, keep_last_k: int):
+-    """Keep only the most recent *keep_last_k* checkpoints.
++def manage_checkpoints(output_dir: str, keep_last_k: int, keep_last_k_states: int | None = None):
++    """Keep only the most recent *keep_last_k* weight checkpoints and *keep_last_k_states* resume state dirs.
+ 
+-    Prunes ``checkpoint_step_*`` (weights, files) and ``accel_state_step_*``
+-    (resume state, dirs) in lockstep so a kept weights file always retains its
+-    sibling state dir.
++    Prunes ``checkpoint_step_*`` (weights, files) to *keep_last_k* and ``accel_state_step_*``
++    (optimizer/scheduler/RNG state dirs) to *keep_last_k_states* (defaults to *keep_last_k*).
+     """
+     import shutil
+ 
+@@ -354,9 +353,10 @@ def manage_checkpoints(output_dir: str, keep_last_k: int):
+             os.remove(old)
+             logger.info("Removed old checkpoint: %s", old)
+ 
++    max_states = keep_last_k if keep_last_k_states is None else max(0, int(keep_last_k_states))
+     state_dirs = [p for p in _glob.glob(os.path.join(output_dir, "accel_state_step_*")) if os.path.isdir(p)]
+     state_dirs.sort(key=lambda p: step_num(p, "accel_state_step_"))
+-    while len(state_dirs) > keep_last_k:
++    while len(state_dirs) > max_states:
+         old = state_dirs.pop(0)
+         try:
+             shutil.rmtree(old)
 diff --git a/policy/OpenWAM/deploy.py b/policy/OpenWAM/deploy.py
 index 088a1fb..fba1331 100644
 --- a/policy/OpenWAM/deploy.py
